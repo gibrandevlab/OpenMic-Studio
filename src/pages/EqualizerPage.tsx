@@ -164,6 +164,23 @@ export function EqualizerPage() {
     return () => window.clearTimeout(timer);
   }, [eq, ready]);
 
+  // Muat ulang saat preset EQ+DSP diterapkan dari halaman Settings.
+  useEffect(() => {
+    const reload = () => {
+      if (!isTauriRuntime()) {
+        return;
+      }
+      getEq()
+        .then((params) => {
+          setEqState(params);
+          setPreset(detectPreset(params.bands));
+        })
+        .catch((reason) => setError(toErrorMessage(reason)));
+    };
+    window.addEventListener("audio-params-changed", reload);
+    return () => window.removeEventListener("audio-params-changed", reload);
+  }, []);
+
   const applyPreset = (value: string) => {
     setPreset(value);
     if (value === EQ_CUSTOM_VALUE) {

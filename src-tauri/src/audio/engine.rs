@@ -18,7 +18,9 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{ErrorKind, SampleFormat, StreamConfig};
+use cpal::{
+    BufferSize, ErrorKind, SampleFormat, StreamConfig, SupportedBufferSize, SupportedStreamConfig,
+};
 use ringbuf::traits::{Consumer, Observer, Producer, Split};
 use ringbuf::{HeapCons, HeapProd, HeapRb};
 use serde::{Deserialize, Serialize};
@@ -34,6 +36,8 @@ use crate::dsp::gain::{
 };
 use crate::dsp::processor::Processor;
 use crate::dsp::resampler::MonitorResampler;
+use crate::dsp::stream_resampler::{StreamResampler, MAX_OUTPUT_PER_INPUT};
+use crate::recorder::{Recorder, RecorderCapture, RECORDER_RING_CAPACITY};
 
 /// Event level meter dari backend ke UI.
 pub const METER_EVENT: &str = "meter";
@@ -331,12 +335,26 @@ pub struct AudioState {
 }
 
 /// Engine audio yang menyimpan stream input dan monitor aktif.
-#[derive(Default)]
 pub struct AudioEngine {
     state: Mutex<EngineState>,
+    recorder: Arc<Recorder>,
+}
+
+impl Default for AudioEngine {
+    fn default() -> Self {
+        Self::new(Arc::new(Recorder::new()))
+    }
 }
 
 impl AudioEngine {
+    /// Membuat engine dengan pengelola perekam bersama.
+    pub fn new(recorder: Arc<Recorder>) -> Self {
+        Self {
+            state: Mutex::new(EngineState::default()),
+            recorder,
+        }
+    }
+
     fn lock_state(&self) -> Result<std::sync::MutexGuard<'_, EngineState>, String> {
         self.state
             .lock()
@@ -346,6 +364,9 @@ impl AudioEngine {
     /// Menghentikan stream monitor dan input (bila ada), tanpa mematikan niat
     /// `monitor_enabled` agar monitor bisa dipulihkan saat input dimulai lagi.
     pub fn stop(&self) -> Result<(), String> {
+        // Finalisasi rekaman sebelum stream input dihentikan (mis. mic dicabut
+        // atau aplikasi keluar).
+        let _ = self.recorder.stop();
         let mut state = self.lock_state()?;
         state.stop_monitor_stream();
         if let Some(mut input) = state.input.take() {
@@ -357,12 +378,18 @@ impl AudioEngine {
     /// Menghentikan stream lama lalu memulai stream input untuk `device_id`.
     /// Bila monitor sedang diinginkan, stream output ikut dipulihkan.
     pub fn start(&self, device_id: &str, app: AppHandle) -> Result<(), String> {
+        let _ = self.recorder.stop();
         let mut state = self.lock_state()?;
         state.stop_monitor_stream();
         if let Some(mut input) = state.input.take() {
             input.shutdown();
         }
-        let input = spawn_input_stream(device_id, Arc::clone(&state.params), app.clone())?;
+        let input = spawn_input_stream(
+            device_id,
+            Arc::clone(&state.params),
+            app.clone(),
+            self.recorder.capture(),
+        )?;
         state.input = Some(input);
         if state.monitor_enabled {
             if let Err(error) = state.start_monitor_stream(app) {
@@ -660,12 +687,14 @@ fn spawn_input_stream(
     device_id: &str,
     params: Arc<SharedParams>,
     app: AppHandle,
+    recorder: Arc<RecorderCapture>,
 ) -> Result<ActiveInput, String> {
     let running = Arc::new(AtomicBool::new(true));
     let slot = Arc::new(MeterSlot::default());
     let metrics = Arc::new(MonitorMetrics::default());
     let consumer_slot = Arc::new(Mutex::new(None));
     let (producer, consumer) = HeapRb::<f32>::new(RING_CAPACITY_SAMPLES).split();
+    let (rec_producer, rec_consumer) = HeapRb::<f32>::new(RECORDER_RING_CAPACITY).split();
     if let Ok(mut guard) = consumer_slot.lock() {
         *guard = Some(consumer);
     }
@@ -677,6 +706,7 @@ fn spawn_input_stream(
     let thread_slot = Arc::clone(&slot);
     let thread_params = Arc::clone(&params);
     let thread_metrics = Arc::clone(&metrics);
+    let thread_recorder = Arc::clone(&recorder);
     let stream_thread = thread::Builder::new()
         .name("audio-stream".to_string())
         .spawn(move || {
@@ -685,8 +715,10 @@ fn spawn_input_stream(
                 &thread_running,
                 &thread_slot,
                 producer,
+                rec_producer,
                 &thread_params,
                 &thread_metrics,
+                &thread_recorder,
             );
             match opened {
                 Ok((stream, sample_rate)) => {
@@ -721,6 +753,7 @@ fn spawn_input_stream(
             );
         }
     };
+    recorder.set_consumer(rec_consumer);
 
     let meter_running = Arc::clone(&running);
     let meter_slot = Arc::clone(&slot);
@@ -757,13 +790,16 @@ fn wait_for_stop(running: &AtomicBool, stop_rx: &Receiver<()>) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn open_input_stream(
     device_id: &str,
     running: &Arc<AtomicBool>,
     slot: &Arc<MeterSlot>,
     producer: HeapProd<f32>,
+    rec_producer: HeapProd<f32>,
     params: &Arc<SharedParams>,
     metrics: &Arc<MonitorMetrics>,
+    recorder: &Arc<RecorderCapture>,
 ) -> Result<(cpal::Stream, u32), String> {
     let host = cpal::default_host();
     let id: cpal::DeviceId = device_id
@@ -773,11 +809,28 @@ fn open_input_stream(
         .device_by_id(&id)
         .ok_or_else(|| "Perangkat input tidak ditemukan atau sudah terputus.".to_string())?;
 
-    let supported = device
+    let default_supported = device
         .default_input_config()
         .map_err(|error| describe_stream_error(&error, "membaca konfigurasi input"))?;
+    let app_config = crate::config::load_app_config().0;
+    let supported = select_input_config(&device, default_supported, app_config.sample_rate);
+    let fixed_buffer = if app_config.buffer_size > 0 {
+        match supported.buffer_size() {
+            SupportedBufferSize::Range { min, max }
+                if *min <= app_config.buffer_size && app_config.buffer_size <= *max =>
+            {
+                Some(app_config.buffer_size)
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
     let sample_format = supported.sample_format();
-    let config: StreamConfig = supported.into();
+    let mut config: StreamConfig = supported.into();
+    config.buffer_size = fixed_buffer
+        .map(BufferSize::Fixed)
+        .unwrap_or(BufferSize::Default);
     let sample_rate = config.sample_rate.max(1);
     let channels = usize::from(config.channels.max(1));
 
@@ -790,8 +843,10 @@ fn open_input_stream(
             slot,
             running,
             producer,
+            rec_producer,
             params,
             metrics,
+            recorder,
         ),
         SampleFormat::I16 => build_input_stream::<i16>(
             &device,
@@ -801,8 +856,10 @@ fn open_input_stream(
             slot,
             running,
             producer,
+            rec_producer,
             params,
             metrics,
+            recorder,
         ),
         SampleFormat::U16 => build_input_stream::<u16>(
             &device,
@@ -812,8 +869,10 @@ fn open_input_stream(
             slot,
             running,
             producer,
+            rec_producer,
             params,
             metrics,
+            recorder,
         ),
         other => return Err(unsupported_sample_format(other)),
     }
@@ -825,6 +884,39 @@ fn open_input_stream(
     Ok((stream, sample_rate))
 }
 
+/// Memilih konfigurasi input dengan sample rate yang diinginkan bila didukung;
+/// jika tidak, memakai konfigurasi default perangkat.
+fn select_input_config(
+    device: &cpal::Device,
+    default: SupportedStreamConfig,
+    desired_rate: u32,
+) -> SupportedStreamConfig {
+    if default.sample_rate() == desired_rate {
+        return default;
+    }
+    let Ok(configs) = device.supported_input_configs() else {
+        return default;
+    };
+    let mut fallback = None;
+    for range in configs {
+        if !range.contains_rate(desired_rate) {
+            continue;
+        }
+        let Some(candidate) = range.try_with_sample_rate(desired_rate) else {
+            continue;
+        };
+        if range.sample_format() == default.sample_format()
+            && range.channels() == default.channels()
+        {
+            return candidate;
+        }
+        if fallback.is_none() {
+            fallback = Some(candidate);
+        }
+    }
+    fallback.unwrap_or(default)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_input_stream<T>(
     device: &cpal::Device,
@@ -834,8 +926,10 @@ fn build_input_stream<T>(
     slot: &Arc<MeterSlot>,
     running: &Arc<AtomicBool>,
     mut producer: HeapProd<f32>,
+    mut rec_producer: HeapProd<f32>,
     params: &Arc<SharedParams>,
     metrics: &Arc<MonitorMetrics>,
+    recorder: &Arc<RecorderCapture>,
 ) -> Result<cpal::Stream, cpal::Error>
 where
     T: cpal::SizedSample + SampleToF32,
@@ -844,9 +938,13 @@ where
     let error_running = Arc::clone(running);
     let params = Arc::clone(params);
     let metrics = Arc::clone(metrics);
+    let recorder = Arc::clone(recorder);
     let mut gain = SmoothedGain::new(params.gain_linear(), sample_rate, SMOOTHING_TIME_MS);
     let mut chain = DynamicsChain::new(sample_rate);
-    let mut was_monitoring = false;
+    let mut rec_resampler_44 = StreamResampler::new(sample_rate, 44_100);
+    let mut rec_resampler_48 = StreamResampler::new(sample_rate, 48_000);
+    let mut last_rec_session = recorder.session_id();
+    let mut was_processing = false;
 
     device.build_input_stream::<T, _, _>(
         *config,
@@ -855,15 +953,27 @@ where
             let mut sum_squares = 0.0f64;
             let mut frames = 0usize;
             let mut clipped = false;
-            let monitoring = params.gate.load(Ordering::Relaxed) && !params.muted();
-            if monitoring {
+            let monitor_enabled = params.gate.load(Ordering::Relaxed);
+            let muted = params.muted();
+            let monitoring = monitor_enabled && !muted;
+            let recording = recorder.is_capturing();
+            let source_processed = recorder.is_source_processed();
+            let need_processing = !muted && (monitor_enabled || (recording && source_processed));
+            if need_processing {
                 gain.set_target(params.gain_linear());
-                if !was_monitoring {
+                if !was_processing {
                     chain.reset();
                 }
                 chain.set_params(&params.effects.snapshot());
                 chain.set_eq(&params.eq.snapshot());
             }
+            let session = recorder.session_id();
+            if session != last_rec_session {
+                last_rec_session = session;
+                rec_resampler_44.reset();
+                rec_resampler_48.reset();
+            }
+            let rec_target = recorder.target_rate();
             let mut dropped = 0u64;
 
             for frame in data.chunks_exact(channels) {
@@ -882,15 +992,38 @@ where
                 let mono = downmix_frame(frame);
                 sum_squares += f64::from(mono) * f64::from(mono);
                 frames += 1;
-                if monitoring {
-                    let mut processed = mono * gain.next_sample();
+                let mut processed = 0.0f32;
+                if need_processing {
+                    processed = mono * gain.next_sample();
                     chain.process(std::slice::from_mut(&mut processed));
-                    if producer.try_push(processed).is_err() {
-                        dropped += 1;
+                }
+                if monitoring && producer.try_push(processed).is_err() {
+                    dropped += 1;
+                }
+                if recording {
+                    // Mute membungkam rekaman juga; sumber raw = sebelum gain.
+                    let value = if muted {
+                        0.0
+                    } else if source_processed {
+                        processed
+                    } else {
+                        mono
+                    };
+                    let resampler = if rec_target == 44_100 {
+                        &mut rec_resampler_44
+                    } else {
+                        &mut rec_resampler_48
+                    };
+                    let mut rec_out = [0.0f32; MAX_OUTPUT_PER_INPUT];
+                    let count = resampler.push(value, &mut rec_out);
+                    for sample in &rec_out[..count] {
+                        if rec_producer.try_push(*sample).is_err() {
+                            recorder.add_dropped(1);
+                        }
                     }
                 }
             }
-            was_monitoring = monitoring;
+            was_processing = need_processing;
 
             if dropped > 0 {
                 metrics.add_dropped(dropped);

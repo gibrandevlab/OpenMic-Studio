@@ -1,13 +1,22 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
+  AppSettings,
   AudioState,
   DeviceLists,
   EffectsParams,
   EqParams,
+  ExportRequest,
+  ExportResult,
   HotkeyStatus,
   MeterPayload,
   MonitorStatus,
+  PresetsPayload,
+  Recording,
+  RecorderState,
+  SavePresetInput,
+  SettingsPayload,
+  StartRecordingOptions,
 } from "../types";
 
 /** Event dari backend saat daftar perangkat audio berubah. */
@@ -131,4 +140,79 @@ export function onMonitorStatus(
   return listen<MonitorStatus>(MONITOR_STATUS_EVENT, (event) => {
     handler(event.payload);
   });
+}
+
+/** Baca state perekam saat ini. */
+export function getRecorderState(): Promise<RecorderState> {
+  return invoke<RecorderState>("get_recorder_state");
+}
+
+/** Mulai merekam. */
+export function startRecording(
+  options: StartRecordingOptions,
+): Promise<RecorderState> {
+  return invoke<RecorderState>("start_recording", { options });
+}
+
+/** Jeda/lanjutkan rekaman. */
+export function pauseRecording(paused: boolean): Promise<RecorderState> {
+  return invoke<RecorderState>("pause_recording", { paused });
+}
+
+/** Hentikan dan finalisasi rekaman. */
+export function stopRecording(): Promise<RecorderState> {
+  return invoke<RecorderState>("stop_recording");
+}
+
+/** Daftar rekaman di folder rekaman. */
+export function listRecordings(): Promise<Recording[]> {
+  return invoke<Recording[]>("list_recordings");
+}
+
+/** Ganti nama rekaman. */
+export function renameRecording(
+  fileName: string,
+  newName: string,
+): Promise<Recording[]> {
+  return invoke<Recording[]>("rename_recording", { fileName, newName });
+}
+
+/** Hapus rekaman. */
+export function deleteRecording(fileName: string): Promise<Recording[]> {
+  return invoke<Recording[]>("delete_recording", { fileName });
+}
+
+/** Export rekaman dengan normalisasi LUFS. */
+export function exportRecording(request: ExportRequest): Promise<ExportResult> {
+  return invoke<ExportResult>("export_recording", { request });
+}
+
+/** Apakah FFmpeg tersedia untuk MP3/FLAC. */
+export function ffmpegAvailable(): Promise<boolean> {
+  return invoke<boolean>("ffmpeg_available");
+}
+
+/** Baca konfigurasi aplikasi. */
+export function getSettings(): Promise<SettingsPayload> {
+  return invoke<SettingsPayload>("get_settings");
+}
+
+/** Simpan konfigurasi aplikasi. */
+export function saveSettings(settings: AppSettings): Promise<SettingsPayload> {
+  return invoke<SettingsPayload>("save_settings", { settings });
+}
+
+/** Baca daftar preset EQ+DSP. */
+export function getPresets(): Promise<PresetsPayload> {
+  return invoke<PresetsPayload>("get_presets");
+}
+
+/** Simpan/tambah preset EQ+DSP. */
+export function savePreset(input: SavePresetInput): Promise<PresetsPayload> {
+  return invoke<PresetsPayload>("save_preset", { input });
+}
+
+/** Hapus preset EQ+DSP. */
+export function deletePreset(id: string): Promise<PresetsPayload> {
+  return invoke<PresetsPayload>("delete_preset", { id });
 }

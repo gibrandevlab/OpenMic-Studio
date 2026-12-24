@@ -3,7 +3,6 @@ import type {
   EffectsParams,
   Hotkey,
   NavItem,
-  Recording,
   SelectOption,
 } from "../types";
 
@@ -32,6 +31,7 @@ export const MOCK_INPUT_DEVICES: AudioDeviceInfo[] = [
     isDefault: true,
     sampleRates: [48000, 44100],
     channels: 2,
+    bufferSizes: [128, 256, 512],
   },
   {
     id: "mic-headset",
@@ -39,6 +39,7 @@ export const MOCK_INPUT_DEVICES: AudioDeviceInfo[] = [
     isDefault: false,
     sampleRates: [44100, 48000],
     channels: 1,
+    bufferSizes: [128, 256, 512],
   },
   {
     id: "mic-virtual",
@@ -46,6 +47,7 @@ export const MOCK_INPUT_DEVICES: AudioDeviceInfo[] = [
     isDefault: false,
     sampleRates: [48000],
     channels: 2,
+    bufferSizes: [256, 512, 1024],
   },
 ];
 
@@ -56,6 +58,7 @@ export const MOCK_OUTPUT_DEVICES: AudioDeviceInfo[] = [
     isDefault: true,
     sampleRates: [48000, 44100],
     channels: 2,
+    bufferSizes: [128, 256, 512],
   },
   {
     id: "out-headphones",
@@ -63,6 +66,7 @@ export const MOCK_OUTPUT_DEVICES: AudioDeviceInfo[] = [
     isDefault: false,
     sampleRates: [48000],
     channels: 2,
+    bufferSizes: [128, 256],
   },
 ];
 
@@ -84,6 +88,8 @@ export const CONTROL_DEFAULTS = {
 export const EFFECT_DEFAULTS: EffectsParams = {
   hpfEnabled: true,
   hpfFrequency: 80,
+  rnnoiseEnabled: false,
+  rnnoiseMix: 100,
   gateEnabled: false,
   gateThreshold: -45,
   gateAttack: 5,
@@ -98,70 +104,30 @@ export const EFFECT_DEFAULTS: EffectsParams = {
   limiterCeiling: -1,
 };
 
-export const RECORDER_FORMATS: SelectOption[] = [
-  { value: "wav24", label: "WAV 24-bit" },
-  { value: "wav16", label: "WAV 16-bit" },
-  { value: "flac", label: "FLAC" },
+export const RECORDING_SAMPLE_RATE_OPTIONS: SelectOption[] = [
+  { value: "44100", label: "44,1 kHz" },
+  { value: "48000", label: "48 kHz" },
 ];
 
-export const RECORDER_DEFAULT_FORMAT = "wav24";
-export const RECORDING_FOLDER = "Musik/OpenMic Studio";
-
-export const RECORDING_FILTER_OPTIONS: SelectOption[] = [
-  { value: "all", label: "Semua format" },
-  { value: "wav", label: "WAV" },
-  { value: "flac", label: "FLAC" },
+export const RECORDING_BIT_DEPTH_OPTIONS: SelectOption[] = [
+  { value: "16", label: "16-bit" },
+  { value: "24", label: "24-bit" },
 ];
 
-export const MOCK_RECORDINGS: Recording[] = [
-  {
-    id: "rec-01",
-    name: "Podcast episode 12",
-    createdAt: "24 Des 2026, 09.15",
-    duration: "32:08",
-    format: "wav",
-    sizeMb: 95.4,
-  },
-  {
-    id: "rec-02",
-    name: "Voice over promo",
-    createdAt: "23 Des 2026, 20.42",
-    duration: "01:24",
-    format: "flac",
-    sizeMb: 4.8,
-  },
-  {
-    id: "rec-03",
-    name: "Take vokal - chorus",
-    createdAt: "22 Des 2026, 14.03",
-    duration: "03:51",
-    format: "wav",
-    sizeMb: 11.2,
-  },
-  {
-    id: "rec-04",
-    name: "Catatan rapat mingguan",
-    createdAt: "21 Des 2026, 10.30",
-    duration: "18:47",
-    format: "flac",
-    sizeMb: 26.5,
-  },
+export const RECORDING_SOURCE_OPTIONS: SelectOption[] = [
+  { value: "processed", label: "Processed (setelah rantai efek)" },
+  { value: "raw", label: "Raw (sebelum gain)" },
 ];
 
-export const LANGUAGE_OPTIONS: SelectOption[] = [
-  { value: "id", label: "Bahasa Indonesia" },
-  { value: "en", label: "English" },
+/** Preset platform untuk normalisasi LUFS saat export. */
+export const EXPORT_LUFS_PRESETS: SelectOption[] = [
+  { value: "-16", label: "Podcast (−16 LUFS)" },
+  { value: "-14", label: "YouTube (−14 LUFS)" },
+  { value: "-18", label: "Broadcast-lembut (−18 LUFS)" },
 ];
 
-export const BUFFER_SIZE_OPTIONS: SelectOption[] = [
-  { value: "128", label: "128 sampel" },
-  { value: "256", label: "256 sampel" },
-  { value: "512", label: "512 sampel" },
+export const EXPORT_SAMPLE_RATE_OPTIONS: SelectOption[] = [
+  { value: "44100", label: "44,1 kHz" },
+  { value: "48000", label: "48 kHz" },
+  { value: "96000", label: "96 kHz" },
 ];
-
-export const SETTINGS_DEFAULTS = {
-  language: "id",
-  bufferSize: "256",
-  launchAtLogin: false,
-  notifications: true,
-};

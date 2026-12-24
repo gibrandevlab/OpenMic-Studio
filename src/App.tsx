@@ -574,7 +574,11 @@ function App() {
               <LibraryPage />
             </div>
             <div hidden={activeTab !== "settings"}>
-              <SettingsPage hotkey={hotkey} onHotkeyChange={handleHotkeyChange} />
+              <SettingsPage
+                hotkey={hotkey}
+                onHotkeyChange={handleHotkeyChange}
+                device={activeDevice}
+              />
             </div>
           </div>
         </main>

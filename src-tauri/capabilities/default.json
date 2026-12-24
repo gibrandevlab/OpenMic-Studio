@@ -3,5 +3,5 @@
   "identifier": "default",
   "description": "Izin minimum untuk jendela utama OpenMic Studio",
   "windows": ["main"],
-  "permissions": ["core:default"]
+  "permissions": ["core:default", "dialog:default"]
 }

@@ -10,7 +10,7 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 
 use cpal::traits::{DeviceTrait, HostTrait};
-use cpal::{Device, ErrorKind, Host, SupportedStreamConfigRange};
+use cpal::{Device, ErrorKind, Host, SupportedBufferSize, SupportedStreamConfigRange};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter};
 
@@ -35,6 +35,8 @@ pub struct DeviceInfo {
     pub is_default: bool,
     pub sample_rates: Vec<u32>,
     pub channels: u16,
+    /// Ukuran buffer yang didukung perangkat (kosong = hanya default perangkat).
+    pub buffer_sizes: Vec<u32>,
 }
 
 /// Daftar perangkat input dan output.
@@ -144,6 +146,7 @@ fn collect_device_info(
         .chain(default_config.map(|config| config.channels()))
         .max()
         .unwrap_or(0);
+    let buffer_sizes = collect_buffer_sizes(&configs);
 
     Ok(Some(DeviceInfo {
         id: id.to_string(),
@@ -151,7 +154,30 @@ fn collect_device_info(
         is_default,
         sample_rates,
         channels,
+        buffer_sizes,
     }))
+}
+
+const COMMON_BUFFER_SIZES: [u32; 6] = [64, 128, 256, 512, 1_024, 2_048];
+
+fn collect_buffer_sizes(configs: &[SupportedStreamConfigRange]) -> Vec<u32> {
+    let mut sizes = BTreeSet::new();
+    for config in configs {
+        if let SupportedBufferSize::Range { min, max } = config.buffer_size() {
+            for size in COMMON_BUFFER_SIZES {
+                if *min <= size && size <= *max {
+                    sizes.insert(size);
+                }
+            }
+            if *min > 0 {
+                sizes.insert(*min);
+            }
+            if *max > 0 {
+                sizes.insert(*max);
+            }
+        }
+    }
+    sizes.into_iter().collect()
 }
 
 /// Perangkat yang tidak mendukung arah ini atau sedang dilepas diabaikan;
@@ -244,11 +270,13 @@ mod tests {
             is_default: true,
             sample_rates: vec![48_000],
             channels: 2,
+            buffer_sizes: vec![128, 256, 512],
         };
         let value = serde_json::to_value(&info).expect("serialisasi DeviceInfo");
         assert_eq!(value["isDefault"], true);
         assert_eq!(value["sampleRates"][0], 48_000);
         assert_eq!(value["channels"], 2);
+        assert_eq!(value["bufferSizes"][1], 256);
         assert!(value.get("is_default").is_none());
     }
 

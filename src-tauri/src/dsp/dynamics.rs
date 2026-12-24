@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use super::eq::{EqParams, EqProcessor};
 use super::processor::Processor;
+use super::rnnoise::{clamp_mix_percent, RnNoiseProcessor};
 
 /// Rentang frekuensi HPF dalam Hz.
 pub const MIN_HPF_HZ: f32 = 40.0;
@@ -50,10 +51,16 @@ pub const MIN_LIMITER_CEILING_DB: f32 = -12.0;
 pub const MAX_LIMITER_CEILING_DB: f32 = 0.0;
 pub const DEFAULT_LIMITER_CEILING_DB: f32 = -1.0;
 
+/// Rentang noise reduction (RNNoise).
+pub const MIN_RNNOISE_MIX: f32 = 0.0;
+pub const MAX_RNNOISE_MIX: f32 = 100.0;
+pub const DEFAULT_RNNOISE_MIX: f32 = 100.0;
+
 /// Konstanta waktu release limiter (tidak terekspos di UI).
 const LIMITER_RELEASE_MS: f32 = 50.0;
 
 const DEFAULT_HPF_ENABLED: bool = true;
+const DEFAULT_RNNOISE_ENABLED: bool = false;
 const DEFAULT_GATE_ENABLED: bool = false;
 const DEFAULT_COMPRESSOR_ENABLED: bool = false;
 const DEFAULT_LIMITER_ENABLED: bool = true;
@@ -72,6 +79,8 @@ fn sanitize(value: f32, min: f32, max: f32, default: f32) -> f32 {
 pub struct EffectsParams {
     pub hpf_enabled: bool,
     pub hpf_frequency: f32,
+    pub rnnoise_enabled: bool,
+    pub rnnoise_mix: f32,
     pub gate_enabled: bool,
     pub gate_threshold: f32,
     pub gate_attack: f32,
@@ -91,6 +100,8 @@ impl Default for EffectsParams {
         Self {
             hpf_enabled: DEFAULT_HPF_ENABLED,
             hpf_frequency: DEFAULT_HPF_HZ,
+            rnnoise_enabled: DEFAULT_RNNOISE_ENABLED,
+            rnnoise_mix: DEFAULT_RNNOISE_MIX,
             gate_enabled: DEFAULT_GATE_ENABLED,
             gate_threshold: DEFAULT_GATE_THRESHOLD_DB,
             gate_attack: DEFAULT_GATE_ATTACK_MS,
@@ -113,6 +124,8 @@ impl EffectsParams {
         Self {
             hpf_enabled: self.hpf_enabled,
             hpf_frequency: clamp_hpf_frequency(self.hpf_frequency),
+            rnnoise_enabled: self.rnnoise_enabled,
+            rnnoise_mix: clamp_mix_percent(self.rnnoise_mix),
             gate_enabled: self.gate_enabled,
             gate_threshold: clamp_gate_threshold(self.gate_threshold),
             gate_attack: clamp_gate_attack(self.gate_attack),
@@ -584,10 +597,11 @@ impl Processor for Limiter {
     }
 }
 
-/// Rantai efek sesuai urutan sampel: HPF → gate → EQ → compressor → limiter.
+/// Rantai efek sesuai urutan sampel: HPF → RNNoise → gate → EQ → compressor → limiter.
 #[derive(Debug, Clone)]
 pub struct DynamicsChain {
     hpf: HighPassFilter,
+    rnnoise: RnNoiseProcessor,
     gate: NoiseGate,
     eq: EqProcessor,
     compressor: Compressor,
@@ -599,6 +613,7 @@ impl DynamicsChain {
         let sample_rate = sample_rate.max(1);
         Self {
             hpf: HighPassFilter::new(sample_rate),
+            rnnoise: RnNoiseProcessor::new(sample_rate),
             gate: NoiseGate::new(sample_rate),
             eq: EqProcessor::new(sample_rate),
             compressor: Compressor::new(sample_rate),
@@ -610,6 +625,8 @@ impl DynamicsChain {
         let params = params.clamped();
         self.hpf
             .set_params(&(params.hpf_enabled, params.hpf_frequency));
+        self.rnnoise
+            .set_params(&(params.rnnoise_enabled, params.rnnoise_mix));
         self.gate.set_params(&(
             params.gate_enabled,
             params.gate_threshold,
@@ -639,6 +656,7 @@ impl Processor for DynamicsChain {
 
     fn process(&mut self, samples: &mut [f32]) {
         Processor::process(&mut self.hpf, samples);
+        Processor::process(&mut self.rnnoise, samples);
         Processor::process(&mut self.gate, samples);
         Processor::process(&mut self.eq, samples);
         Processor::process(&mut self.compressor, samples);
@@ -651,6 +669,7 @@ impl Processor for DynamicsChain {
 
     fn reset(&mut self) {
         Processor::reset(&mut self.hpf);
+        Processor::reset(&mut self.rnnoise);
         Processor::reset(&mut self.gate);
         Processor::reset(&mut self.eq);
         Processor::reset(&mut self.compressor);
@@ -724,6 +743,8 @@ mod tests {
         let value = serde_json::to_value(EffectsParams::default()).expect("serialisasi efek");
         assert_eq!(value["hpfEnabled"], true);
         assert_eq!(value["hpfFrequency"], DEFAULT_HPF_HZ);
+        assert_eq!(value["rnnoiseEnabled"], false);
+        assert_eq!(value["rnnoiseMix"], DEFAULT_RNNOISE_MIX);
         assert_eq!(value["gateThreshold"], DEFAULT_GATE_THRESHOLD_DB);
         assert_eq!(value["gateAttack"], DEFAULT_GATE_ATTACK_MS);
         assert_eq!(value["gateRelease"], DEFAULT_GATE_RELEASE_MS);
@@ -854,6 +875,7 @@ mod tests {
         // Semua tahap di-bypass → sampel tidak berubah.
         let bypassed = EffectsParams {
             hpf_enabled: false,
+            rnnoise_enabled: false,
             gate_enabled: false,
             compressor_enabled: false,
             limiter_enabled: false,

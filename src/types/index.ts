@@ -17,6 +17,7 @@ export interface AudioDeviceInfo {
   isDefault: boolean;
   sampleRates: number[];
   channels: number;
+  bufferSizes: number[];
 }
 
 export interface DeviceLists {
@@ -57,6 +58,8 @@ export interface AudioState {
 export interface EffectsParams {
   hpfEnabled: boolean;
   hpfFrequency: number;
+  rnnoiseEnabled: boolean;
+  rnnoiseMix: number;
   gateEnabled: boolean;
   gateThreshold: number;
   gateAttack: number;
@@ -112,10 +115,97 @@ export interface EqPreset {
 }
 
 export interface Recording {
+  fileName: string;
+  name: string;
+  filePath: string;
+  format: string;
+  durationMs: number;
+  sizeBytes: number;
+  modifiedMs: number;
+  sampleRate: number;
+  channels: number;
+  bitDepth: number;
+}
+
+export type RecordingSource = "processed" | "raw";
+
+export interface RecorderState {
+  recording: boolean;
+  paused: boolean;
+  fileName: string | null;
+  filePath: string | null;
+  elapsedMs: number;
+  samplesWritten: number;
+  droppedSamples: number;
+  sampleRate: number;
+  bitDepth: number;
+  source: RecordingSource;
+  maxDurationSeconds: number;
+  error: string | null;
+}
+
+export interface StartRecordingOptions {
+  sampleRate: number;
+  bitDepth: number;
+  source: RecordingSource;
+  maxDurationSeconds: number;
+}
+
+export interface AppSettings {
+  version: number;
+  muteHotkey: string;
+  sampleRate: number;
+  bufferSize: number;
+  recordingDir: string;
+  recordingSampleRate: number;
+  recordingBitDepth: number;
+  recordingSource: RecordingSource;
+  recordingMaxSeconds: number;
+}
+
+export interface SettingsPayload {
+  settings: AppSettings;
+  warning: string | null;
+}
+
+export interface Preset {
   id: string;
   name: string;
-  createdAt: string;
-  duration: string;
+  eq: EqParams;
+  effects: EffectsParams;
+}
+
+export interface PresetsPayload {
+  presets: Preset[];
+  warning: string | null;
+}
+
+export interface SavePresetInput {
+  id: string | null;
+  name: string;
+  eq: EqParams;
+  effects: EffectsParams;
+}
+
+export type ExportFormat = "wav" | "mp3" | "flac";
+
+export interface ExportRequest {
+  fileName: string;
+  format: ExportFormat;
+  sampleRate: number;
+  targetLufs: number;
+  bitDepth: number;
+}
+
+export interface ExportResult {
+  filePath: string;
+  fileName: string;
+  lufsBefore: number;
+  lufsAfter: number;
+  truePeakDb: number;
+  targetLufs: number;
+  sampleRate: number;
   format: string;
-  sizeMb: number;
+  peakLimited: boolean;
+  warning: string | null;
 }

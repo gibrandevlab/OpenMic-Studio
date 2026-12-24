@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { Activity, Gauge, Shield, TriangleAlert, Zap } from "lucide-react";
+import { Activity, AudioLines, Gauge, Shield, TriangleAlert, Zap } from "lucide-react";
 import { PageHeader } from "../components/PageHeader";
 import { Card } from "../components/ui/Card";
 import { Slider } from "../components/ui/Slider";
@@ -15,6 +15,8 @@ function sameEffects(a: EffectsParams, b: EffectsParams): boolean {
   return (
     a.hpfEnabled === b.hpfEnabled &&
     a.hpfFrequency === b.hpfFrequency &&
+    a.rnnoiseEnabled === b.rnnoiseEnabled &&
+    a.rnnoiseMix === b.rnnoiseMix &&
     a.gateEnabled === b.gateEnabled &&
     a.gateThreshold === b.gateThreshold &&
     a.gateAttack === b.gateAttack &&
@@ -95,6 +97,20 @@ export function EffectsPage() {
     return () => window.clearTimeout(timer);
   }, [fx, ready]);
 
+  // Muat ulang saat preset diterapkan dari halaman Settings.
+  useEffect(() => {
+    const reload = () => {
+      if (!isTauriRuntime()) {
+        return;
+      }
+      getEffects()
+        .then((params) => setFx(params))
+        .catch((reason) => setError(toErrorMessage(reason)));
+    };
+    window.addEventListener("audio-params-changed", reload);
+    return () => window.removeEventListener("audio-params-changed", reload);
+  }, []);
+
   const update = (patch: Partial<EffectsParams>) => {
     setFx((previous) => ({ ...previous, ...patch }));
   };
@@ -137,6 +153,26 @@ export function EffectsPage() {
             unit="Hz"
             disabled={!fx.hpfEnabled}
             onChange={(value) => update({ hpfFrequency: value })}
+          />
+        </Card>
+
+        <Card title="Noise reduction (RNNoise)" icon={<AudioLines size={16} />}>
+          <Toggle
+            label="Aktifkan RNNoise"
+            description="Meredam kebisingan latar. Menambah latensi sekitar 10 ms (satu frame 480 sampel @48 kHz)."
+            checked={fx.rnnoiseEnabled}
+            onChange={(value) => update({ rnnoiseEnabled: value })}
+          />
+          <Slider
+            label="Mix noise reduction"
+            value={fx.rnnoiseMix}
+            min={0}
+            max={100}
+            step={1}
+            unit="%"
+            description="0% hanya sinyal kering (tetap tertunda agar sejajar), 100% penuh hasil RNNoise."
+            disabled={!fx.rnnoiseEnabled}
+            onChange={(value) => update({ rnnoiseMix: value })}
           />
         </Card>
 

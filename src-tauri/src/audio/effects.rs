@@ -13,6 +13,8 @@ use crate::dsp::eq::{EqBandParams, EqFilterType, EqParams, EQ_BAND_COUNT};
 pub struct SharedEffects {
     hpf_enabled: AtomicBool,
     hpf_frequency_bits: AtomicU32,
+    rnnoise_enabled: AtomicBool,
+    rnnoise_mix_bits: AtomicU32,
     gate_enabled: AtomicBool,
     gate_threshold_bits: AtomicU32,
     gate_attack_bits: AtomicU32,
@@ -43,6 +45,10 @@ impl SharedEffects {
             .store(clamped.hpf_enabled, Ordering::Relaxed);
         self.hpf_frequency_bits
             .store(clamped.hpf_frequency.to_bits(), Ordering::Relaxed);
+        self.rnnoise_enabled
+            .store(clamped.rnnoise_enabled, Ordering::Relaxed);
+        self.rnnoise_mix_bits
+            .store(clamped.rnnoise_mix.to_bits(), Ordering::Relaxed);
         self.gate_enabled
             .store(clamped.gate_enabled, Ordering::Relaxed);
         self.gate_threshold_bits
@@ -75,6 +81,8 @@ impl SharedEffects {
         EffectsParams {
             hpf_enabled: self.hpf_enabled.load(Ordering::Relaxed),
             hpf_frequency: f32::from_bits(self.hpf_frequency_bits.load(Ordering::Relaxed)),
+            rnnoise_enabled: self.rnnoise_enabled.load(Ordering::Relaxed),
+            rnnoise_mix: f32::from_bits(self.rnnoise_mix_bits.load(Ordering::Relaxed)),
             gate_enabled: self.gate_enabled.load(Ordering::Relaxed),
             gate_threshold: f32::from_bits(self.gate_threshold_bits.load(Ordering::Relaxed)),
             gate_attack: f32::from_bits(self.gate_attack_bits.load(Ordering::Relaxed)),

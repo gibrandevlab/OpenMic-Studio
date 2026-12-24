@@ -5,12 +5,9 @@
 //! melepas pintasan lama. Di Linux Wayland, dukungan pintasan global bergantung
 //! pada compositor (lihat docs/UJI-MANUAL.md).
 
-use std::fs;
-use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::Mutex;
 
-use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, State};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Modifiers, Shortcut};
@@ -30,25 +27,6 @@ pub struct HotkeyStatus {
     pub error: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct AppConfig {
-    #[serde(default = "default_hotkey")]
-    mute_hotkey: String,
-}
-
-fn default_hotkey() -> String {
-    DEFAULT_MUTE_HOTKEY.to_string()
-}
-
-impl Default for AppConfig {
-    fn default() -> Self {
-        Self {
-            mute_hotkey: default_hotkey(),
-        }
-    }
-}
-
 /// State pintasan yang dibagi ke command Tauri.
 pub struct HotkeyState {
     current: Mutex<HotkeyStatus>,
@@ -56,9 +34,7 @@ pub struct HotkeyState {
 
 /// Memuat konfigurasi pintasan lalu mendaftarkannya. Mengembalikan status awal.
 pub fn setup(app: &AppHandle) -> HotkeyStatus {
-    let saved = load_config()
-        .map(|config| config.mute_hotkey)
-        .unwrap_or_else(|| DEFAULT_MUTE_HOTKEY.to_string());
+    let saved = crate::config::load_app_config().0.mute_hotkey;
     let status = match Shortcut::from_str(saved.trim()) {
         Ok(shortcut) => match app.global_shortcut().register(shortcut) {
             Ok(()) => HotkeyStatus {
@@ -117,29 +93,6 @@ fn format_hotkey(shortcut: &Shortcut) -> String {
     parts.join("+")
 }
 
-fn config_path() -> Option<PathBuf> {
-    ProjectDirs::from("com", "Gibrandevlab", "OpenMicStudio")
-        .map(|dirs| dirs.config_dir().join("settings.json"))
-}
-
-fn load_config() -> Option<AppConfig> {
-    let path = config_path()?;
-    let data = fs::read_to_string(path).ok()?;
-    serde_json::from_str(&data).ok()
-}
-
-fn save_config(config: &AppConfig) -> Result<(), String> {
-    let path = config_path()
-        .ok_or_else(|| "Direktori konfigurasi aplikasi tidak tersedia.".to_string())?;
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|error| format!("Gagal membuat direktori konfigurasi: {error}"))?;
-    }
-    let data = serde_json::to_string_pretty(config)
-        .map_err(|error| format!("Gagal menyusun konfigurasi: {error}"))?;
-    fs::write(&path, data).map_err(|error| format!("Gagal menyimpan konfigurasi: {error}"))
-}
-
 /// Command Tauri: baca status pintasan mute saat ini.
 #[tauri::command]
 pub fn get_hotkey_status(state: State<'_, HotkeyState>) -> Result<HotkeyStatus, String> {
@@ -177,15 +130,14 @@ pub fn set_mute_hotkey(
         return Ok(current);
     }
 
-    let previous_config = load_config().unwrap_or_default();
-    let next_config = AppConfig {
-        mute_hotkey: display.clone(),
-    };
-    save_config(&next_config)?;
+    let previous_config = crate::config::load_app_config().0;
+    crate::config::update_app_config(|config| {
+        config.mute_hotkey = display.clone();
+    })?;
 
     if let Err(error) = app.global_shortcut().register(parsed) {
         // Kembalikan berkas konfigurasi agar tidak menunjuk pintasan yang gagal.
-        let _ = save_config(&previous_config);
+        let _ = crate::config::save_app_config(&previous_config);
         return Err(format!(
             "Pintasan {display} tidak dapat didaftarkan karena kemungkinan sudah dipakai aplikasi lain ({error})."
         ));
