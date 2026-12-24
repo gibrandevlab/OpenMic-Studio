@@ -2,9 +2,10 @@ import { MicOff, Volume2 } from "lucide-react";
 import type { Hotkey } from "../types";
 
 interface StatusBarProps {
-  levelDb: number;
+  levelDb: number | null;
   sampleRate: number;
   channels: number;
+  clipping: boolean;
   muted: boolean;
   hotkey: Hotkey;
 }
@@ -13,12 +14,14 @@ export function StatusBar({
   levelDb,
   sampleRate,
   channels,
+  clipping,
   muted,
   hotkey,
 }: StatusBarProps) {
-  const levelLabel = Number.isFinite(levelDb)
-    ? `${levelDb.toFixed(1)} dB`
-    : "−∞ dB";
+  const levelLabel =
+    levelDb !== null && Number.isFinite(levelDb)
+      ? `${levelDb.toFixed(1)} dB`
+      : "−∞ dB";
   const rateLabel =
     sampleRate % 1000 === 0 ? `${sampleRate / 1000} kHz` : `${sampleRate} Hz`;
 
@@ -30,7 +33,18 @@ export function StatusBar({
       <div className="flex min-w-0 items-center gap-4">
         <span className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap">
           <Volume2 size={14} aria-hidden="true" className="text-slate-500" />
-          <span className="tabular-nums text-slate-300">{levelLabel}</span>
+          <span
+            className={`tabular-nums ${
+              clipping ? "text-red-300" : "text-slate-300"
+            }`}
+          >
+            {levelLabel}
+          </span>
+          {clipping ? (
+            <span className="rounded bg-red-400/15 px-1 text-[11px] text-red-300">
+              Clip
+            </span>
+          ) : null}
         </span>
         <span className="truncate whitespace-nowrap">
           {rateLabel} · {channels} ch

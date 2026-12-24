@@ -14,27 +14,29 @@ import { Toggle } from "../components/ui/Toggle";
 import {
   AUDIO_CHAIN,
   CONTROL_DEFAULTS,
-  MOCK_LEVEL_DB,
   MUTE_HOTKEY,
 } from "../data/mock";
 import { pickSampleRate } from "../lib/audio";
-import type { AudioDeviceInfo } from "../types";
+import type { AudioDeviceInfo, MeterPayload } from "../types";
 
 interface ControlPageProps {
   device: AudioDeviceInfo | undefined;
   connected: boolean;
   muted: boolean;
+  meter: MeterPayload | null;
   onMutedChange: (muted: boolean) => void;
 }
 
 const MIN_DB = -60;
 
-function formatDb(db: number) {
-  return Number.isFinite(db) ? `${db.toFixed(1)} dB` : "−∞ dB";
+function formatDb(db: number | null) {
+  return db !== null && Number.isFinite(db)
+    ? `${db.toFixed(1)} dB`
+    : "−∞ dB";
 }
 
-function dbToPercent(db: number) {
-  if (!Number.isFinite(db)) {
+function dbToPercent(db: number | null) {
+  if (db === null || !Number.isFinite(db)) {
     return 0;
   }
   return Math.min(100, Math.max(0, ((db - MIN_DB) / -MIN_DB) * 100));
@@ -49,13 +51,16 @@ function formatRate(sampleRate: number) {
 function LevelRow({
   label,
   db,
+  holdDb = null,
   accent = false,
 }: {
   label: string;
-  db: number;
+  db: number | null;
+  holdDb?: number | null;
   accent?: boolean;
 }) {
   const percent = dbToPercent(db);
+  const holdPercent = holdDb === null ? null : dbToPercent(holdDb);
 
   return (
     <div className="py-1.5">
@@ -63,16 +68,19 @@ function LevelRow({
         <span className="text-slate-400">{label}</span>
         <span className="tabular-nums text-slate-200">{formatDb(db)}</span>
       </div>
-      <div
-        className="mt-1.5 h-2 w-full overflow-hidden rounded-full bg-white/5"
-        aria-hidden="true"
-      >
+      <div className="relative mt-1.5 h-2 w-full overflow-hidden rounded-full bg-white/5" aria-hidden="true">
         <div
           className={`h-full rounded-full transition-[width] duration-200 ${
             accent ? "bg-accent" : "bg-slate-500"
           }`}
           style={{ width: `${percent}%` }}
         />
+        {holdPercent !== null ? (
+          <div
+            className="absolute inset-y-0 w-0.5 bg-white/80"
+            style={{ left: `calc(${holdPercent}% - 1px)` }}
+          />
+        ) : null}
       </div>
     </div>
   );
@@ -82,12 +90,12 @@ export function ControlPage({
   device,
   connected,
   muted,
+  meter,
   onMutedChange,
 }: ControlPageProps) {
   const [gainDb, setGainDb] = useState(CONTROL_DEFAULTS.gainDb);
   const [monitorDb, setMonitorDb] = useState(CONTROL_DEFAULTS.monitorDb);
-
-  const processedDb = muted ? Number.NEGATIVE_INFINITY : MOCK_LEVEL_DB.processed;
+  const clipping = meter?.clipping ?? false;
 
   return (
     <div>
@@ -182,15 +190,34 @@ export function ControlPage({
         </Card>
 
         <Card title="Level" icon={<Gauge size={16} />}>
-          <LevelRow label="Raw (sebelum gain)" db={MOCK_LEVEL_DB.raw} />
           <LevelRow
-            label="Processed"
-            db={processedDb}
+            label="Peak (raw, sebelum gain)"
+            db={meter?.peakDb ?? null}
+            holdDb={meter?.peakHoldDb ?? null}
             accent
           />
+          <LevelRow label="RMS" db={meter?.rmsDb ?? null} />
+          <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <span className="inline-flex items-center gap-1.5 rounded-md border border-white/10 bg-white/5 px-2 py-1">
+              <span
+                aria-hidden="true"
+                className={`h-1.5 w-1.5 rounded-full ${
+                  clipping ? "bg-red-400" : "bg-slate-600"
+                }`}
+              />
+              <span className={clipping ? "text-red-300" : "text-slate-400"}>
+                {clipping ? "Clipping" : "Level aman"}
+              </span>
+            </span>
+            <span className="tabular-nums text-slate-400">
+              Peak hold {formatDb(meter?.peakHoldDb ?? null)}
+            </span>
+          </div>
           <p className="mt-2 inline-flex items-center gap-1.5 text-xs text-slate-500">
             <Volume2 size={13} aria-hidden="true" />
-            Nilai level masih mock.
+            {meter
+              ? "Raw sebelum gain, dBFS dengan lantai −60 dB."
+              : "Menunggu sinyal audio dari perangkat."}
           </p>
         </Card>
 

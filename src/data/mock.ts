@@ -50,11 +50,6 @@ export const MOCK_INPUT_DEVICES: AudioDeviceInfo[] = [
   },
 ];
 
-export const MOCK_LEVEL_DB = {
-  raw: -12.4,
-  processed: -9.8,
-};
-
 export const AUDIO_CHAIN = [
   "Gain",
   "HPF",

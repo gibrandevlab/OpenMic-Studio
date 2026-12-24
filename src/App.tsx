@@ -1,22 +1,30 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { TriangleAlert } from "lucide-react";
 import { Sidebar } from "./components/Sidebar";
 import { StatusBar } from "./components/StatusBar";
 import { TopBar } from "./components/TopBar";
-import {
-  MOCK_INPUT_DEVICES,
-  MOCK_LEVEL_DB,
-  MUTE_HOTKEY,
-} from "./data/mock";
+import { MOCK_INPUT_DEVICES, MUTE_HOTKEY } from "./data/mock";
 import { pickSampleRate } from "./lib/audio";
-import { isTauriRuntime, listDevices, onDevicesChanged } from "./lib/tauri";
+import {
+  isTauriRuntime,
+  listDevices,
+  onDevicesChanged,
+  onMeter,
+  startMeter,
+  stopMeter,
+} from "./lib/tauri";
 import { ControlPage } from "./pages/ControlPage";
 import { EffectsPage } from "./pages/EffectsPage";
 import { EqualizerPage } from "./pages/EqualizerPage";
 import { LibraryPage } from "./pages/LibraryPage";
 import { RecorderPage } from "./pages/RecorderPage";
 import { SettingsPage } from "./pages/SettingsPage";
-import type { AudioDeviceInfo, DeviceLists, TabId } from "./types";
+import type {
+  AudioDeviceInfo,
+  DeviceLists,
+  MeterPayload,
+  TabId,
+} from "./types";
 
 function selectInitialDevice(inputs: AudioDeviceInfo[]): string {
   return inputs.find((device) => device.isDefault)?.id ?? inputs[0]?.id ?? "";
@@ -39,8 +47,17 @@ function App() {
   const [lastKnownDevice, setLastKnownDevice] =
     useState<AudioDeviceInfo | null>(null);
   const [deviceError, setDeviceError] = useState<string | null>(null);
+  const [meterError, setMeterError] = useState<string | null>(null);
   const [devicesLoading, setDevicesLoading] = useState(true);
   const [muted, setMuted] = useState(false);
+  const [meter, setMeter] = useState<MeterPayload | null>(null);
+  const meterQueue = useRef<Promise<void>>(Promise.resolve());
+
+  // Operasi start/stop meter dijalankan berurutan agar start device baru tidak
+  // mendahului stop device lama.
+  const enqueueMeterOp = useCallback((operation: () => Promise<void>) => {
+    meterQueue.current = meterQueue.current.then(operation).catch(() => {});
+  }, []);
 
   const applyDeviceLists = useCallback((lists: DeviceLists) => {
     setDevices(lists.inputs);
@@ -120,6 +137,37 @@ function App() {
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, []);
 
+  useEffect(() => {
+    if (!isTauriRuntime()) {
+      return;
+    }
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+
+    onMeter((payload) => {
+      if (!disposed) {
+        setMeter(payload);
+      }
+    })
+      .then((stop) => {
+        if (disposed) {
+          stop();
+        } else {
+          unlisten = stop;
+        }
+      })
+      .catch((error) => {
+        if (!disposed) {
+          setMeterError(toErrorMessage(error));
+        }
+      });
+
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, []);
+
   const selectedDevice = devices.find(
     (device) => device.id === selectedDeviceId,
   );
@@ -131,6 +179,38 @@ function App() {
     }
   }, [selectedDevice]);
 
+  useEffect(() => {
+    if (!isTauriRuntime()) {
+      setMeter(null);
+      return;
+    }
+    if (!connected || selectedDeviceId === "") {
+      setMeter(null);
+      setMeterError(null);
+      enqueueMeterOp(() => stopMeter());
+      return;
+    }
+
+    let cancelled = false;
+    setMeter(null);
+    setMeterError(null);
+    enqueueMeterOp(async () => {
+      try {
+        await startMeter(selectedDeviceId);
+      } catch (error) {
+        if (!cancelled) {
+          setMeterError(toErrorMessage(error));
+        }
+      }
+    });
+
+    return () => {
+      cancelled = true;
+      setMeter(null);
+      enqueueMeterOp(() => stopMeter());
+    };
+  }, [connected, selectedDeviceId, enqueueMeterOp]);
+
   const activeDevice = selectedDevice ?? lastKnownDevice ?? undefined;
   const deviceStatus =
     devicesLoading && devices.length === 0
@@ -140,8 +220,6 @@ function App() {
         : selectedDeviceId !== ""
           ? "disconnected"
           : "empty";
-  const levelDb = muted ? Number.NEGATIVE_INFINITY : MOCK_LEVEL_DB.processed;
-
   const handleRefresh = useCallback(() => {
     if (!isTauriRuntime()) {
       applyDeviceLists({ inputs: MOCK_INPUT_DEVICES, outputs: [] });
@@ -177,6 +255,16 @@ function App() {
         </div>
       ) : null}
 
+      {meterError ? (
+        <div
+          role="alert"
+          className="flex shrink-0 items-start gap-2 border-b border-amber-400/20 bg-amber-400/10 px-4 py-2 text-xs text-amber-200"
+        >
+          <TriangleAlert size={14} aria-hidden="true" className="mt-0.5 shrink-0" />
+          <span>{meterError}</span>
+        </div>
+      ) : null}
+
       <div className="flex min-h-0 flex-1 overflow-hidden">
         <Sidebar activeTab={activeTab} onTabChange={setActiveTab} />
 
@@ -187,6 +275,7 @@ function App() {
                 device={activeDevice}
                 connected={connected}
                 muted={muted}
+                meter={meter}
                 onMutedChange={setMuted}
               />
             </div>
@@ -210,9 +299,10 @@ function App() {
       </div>
 
       <StatusBar
-        levelDb={levelDb}
+        levelDb={meter?.rmsDb ?? null}
         sampleRate={pickSampleRate(activeDevice?.sampleRates ?? [])}
         channels={activeDevice?.channels ?? 2}
+        clipping={meter?.clipping ?? false}
         muted={muted}
         hotkey={MUTE_HOTKEY}
       />

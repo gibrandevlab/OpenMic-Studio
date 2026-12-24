@@ -24,6 +24,14 @@ export interface DeviceLists {
   outputs: AudioDeviceInfo[];
 }
 
+/** Data level meter dari backend (event `meter`, ±30 FPS). */
+export interface MeterPayload {
+  peakDb: number;
+  rmsDb: number;
+  peakHoldDb: number;
+  clipping: boolean;
+}
+
 export interface NavItem {
   id: TabId;
   label: string;
