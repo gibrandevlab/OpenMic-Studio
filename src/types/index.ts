@@ -53,6 +53,24 @@ export interface AudioState {
   monitorVolumePercent: number;
 }
 
+/** Parameter efek dinamis di backend (camelCase sesuai serde). */
+export interface EffectsParams {
+  hpfEnabled: boolean;
+  hpfFrequency: number;
+  gateEnabled: boolean;
+  gateThreshold: number;
+  gateAttack: number;
+  gateRelease: number;
+  compressorEnabled: boolean;
+  compressorThreshold: number;
+  compressorRatio: number;
+  compressorAttack: number;
+  compressorRelease: number;
+  compressorMakeup: number;
+  limiterEnabled: boolean;
+  limiterCeiling: number;
+}
+
 export interface NavItem {
   id: TabId;
   label: string;

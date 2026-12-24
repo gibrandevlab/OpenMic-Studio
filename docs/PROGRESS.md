@@ -7,36 +7,32 @@
 | 03-perangkat | selesai (lokal + hardware Windows) |
 | 04-engine-meter | selesai (lokal + stream nyata) |
 | 05-gain-monitor | selesai (lokal + monitor nyata 10 menit Windows) |
-| 06–12 | belum |
+| 06-dsp-dinamika | selesai (lokal) |
+| 07–12 | belum |
 
-## 01–04 (ringkas)
-- 01: scaffold Tauri v2 + React 19 + TS strict + Vite + Tailwind v4; jendela 1100x720; capability minimal; macOS plist/entitlements; CI; CSP `null`; versi terkunci.
-- 02: shell top bar, sidebar 6 tab, kartu, status bar; komponen Card/Toggle/Slider/Select; Ctrl+Shift+M.
-- 03: cpal 0.18.2; `list_devices` input/output; hot-plug polling 2 detik → `devices-changed`; pilihan terputus dipertahankan; fallback mock browser.
-- 04: `start_meter`/`stop_meter`; stream input dibangun, dijalankan, di-drop di thread pemilik; f32/i16/u16; downmix mono; meter atomik tiap 33 ms; payload hening saat berhenti; mute tidak memengaruhi meter raw.
+## 01–05 (ringkas)
+- 01: scaffold Tauri v2 + React 19 + TS strict + Vite + Tailwind v4; CSP `null`; versi terkunci.
+- 02: shell, kartu, komponen UI; 03: enumerasi perangkat + hot-plug; 04: stream input, downmix, meter raw atomik.
+- 05: gain/volume monitor tersmoothing, mute instan, ring buffer SPSC + resampler drift ±1%; status monitor 500 ms.
+- Monitoring default OFF; pilihan output/peringatan feedback heuristik nama; gain/volume/output belum dipersist.
 
-## 05-gain-monitor
-- Gain −24..+24 dB dan volume monitor 0–100% lewat atomic + smoothing 10 ms; mute instan memaksa output senyap dan mengosongkan antrean.
-- Monitoring default OFF, output bisa dipilih; peringatan feedback tampil bila nama output tidak cocok pola headphone (heuristik).
-- Ring buffer SPSC `ringbuf` 16.384 sampel input→output; resampler interpolasi linier + kendali drift ±1% dengan target isi 20 ms; high-water trim 4× target mencegah latensi menumpuk; underrun diisi senyap; output f32/i16/u16; mono di-upmix ke semua kanal.
-- Callback output tidak memakai blocking lock; hanya `Mutex::try_lock` non-blocking untuk mengambil consumer, dan kontrol mengambil consumer setelah stream dihentikan.
-- Event `monitor-status` tiap 500 ms: `{active, latencyMs, underrunFrames, droppedSamples, inputSampleRate, outputSampleRate, error}`.
-- UI Control: slider gain, toggle Monitoring, pilih output, volume monitor, peringatan feedback, status latensi/underrun/drop/konversi rate. Monitor dipulihkan saat input diganti; error output mematikan monitoring dan tampil di banner.
+## 06-dsp-dinamika
+- Trait `Processor` (`process`, `set_params`, `reset`) dengan bypass per tahap.
+- HPF RBJ orde 2 (40–300 Hz, default 80), gate (threshold −80..0 dB, attack 0,1–100 ms, release 10–1000 ms), compressor (threshold −60..0 dB, ratio 1–20, attack 0,1–100 ms, release 10–1000 ms, makeup 0–24 dB), limiter (ceiling −12..0 dB, default −1).
+- Parameter lewat atomik `SharedEffects`; command `get_effects`/`set_effects` dengan clamp di backend. Rantai HPF → gate → compressor → limiter dipasang di callback input setelah gain, hanya saat monitoring; state di-reset saat monitoring mulai. Tanpa alokasi/lock di callback.
+- Halaman Effects memuat `get_effects` dan mengirim `set_effects` (debounce 60 ms); slider lengkap sesuai rentang.
+- Unit test sintetis: HPF meredam 30 Hz dan melewatkan 1 kHz, gate menutup/membuka, compressor sesuai kurva, limiter dan rantai tidak melewati ceiling, bypass, clamp, serialisasi camelCase.
 
 ## Keputusan
-- Latensi terukur = sampel input di ring + sampel ditahan resampler (queue/buffer, target 20 ms), bukan total latensi OS/perangkat.
-- Deteksi headphone hanya berdasarkan nama perangkat karena tidak ada flag portabel; gain, volume, dan pilihan perangkat belum dipersist.
+- Filter ditulis sendiri (RBJ) tanpa dependensi baru; meter tetap raw sebelum gain; efek baru diterapkan pada jalur monitor.
 
 ## Masalah terbuka
-- Startup monitor dapat mencatat underrun/drop satu kali saat antrean awal menumpuk; setelah itu stabil (soak: underrun 40, drop 0).
-- Meter masih raw (sebelum gain) dan DSP lain belum ada.
-- Belum ada nilai "Processed"; belum ada rekaman.
+- DSP belum diterapkan ke rekaman (perekam belum ada); RNNoise/EQ dan meter "Processed" belum ada.
+- Perubahan cutoff/ceiling belum di-smoothing penuh sehingga bisa menimbulkan klik kecil.
 
 ## Belum diuji
-- Input/output dengan sample rate berbeda pada hardware nyata (konversi diuji lewat unit test), cabut output saat monitoring, Linux/macOS, izin ditolak nyata, `tauri build`/bundle.
+- Hardware nyata dengan gate/compressor/limiter aktif, pengaruh efek ke latensi monitor, UI Effects lewat `tauri dev` (baru diverifikasi build), Linux/macOS, bundle.
 
 ## Verifikasi lokal (Windows)
 - `npm run build`: lulus.
-- `cargo fmt --check`, `cargo clippy -- -D warnings`, `cargo test`: lulus (34 tes).
-- Soak monitor 10 menit 13 detik (19:11:17–19:21:30, mic PD200X 48 kHz 1 ch → output Realtek 48 kHz, volume 0%): latensi antrean 19.3–19.4 ms stabil, underrun 40 (awal), drop 0.
-- `tauri dev` + CDP: default monitoring OFF, volume 0 lewat slider, toggle monitoring, pilihan output, state `get_audio_state` cocok, peringatan feedback tampil.
+- `cargo fmt --check`, `cargo clippy -- -D warnings`, `cargo test`: lulus (47 tes).

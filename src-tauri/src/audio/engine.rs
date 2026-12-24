@@ -24,11 +24,14 @@ use ringbuf::{HeapCons, HeapProd, HeapRb};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, State};
 
+use super::effects::SharedEffects;
 use super::meter::{MeterPayload, MeterProcessor, CLIP_THRESHOLD};
+use crate::dsp::dynamics::{DynamicsChain, EffectsParams};
 use crate::dsp::gain::{
     clamp_gain_db, clamp_volume_percent, db_to_linear, percent_to_linear, SmoothedGain,
     DEFAULT_GAIN_DB, DEFAULT_MONITOR_VOLUME_PERCENT, SMOOTHING_TIME_MS,
 };
+use crate::dsp::processor::Processor;
 use crate::dsp::resampler::MonitorResampler;
 
 /// Event level meter dari backend ke UI.
@@ -244,6 +247,7 @@ struct SharedParams {
     volume_percent_bits: AtomicU32,
     /// True hanya saat stream output monitor benar-benar aktif.
     gate: AtomicBool,
+    effects: SharedEffects,
 }
 
 impl Default for SharedParams {
@@ -253,6 +257,7 @@ impl Default for SharedParams {
             muted: AtomicBool::new(false),
             volume_percent_bits: AtomicU32::new(DEFAULT_MONITOR_VOLUME_PERCENT.to_bits()),
             gate: AtomicBool::new(false),
+            effects: SharedEffects::new(&EffectsParams::default()),
         }
     }
 }
@@ -384,6 +389,18 @@ impl AudioEngine {
     pub fn set_monitor_volume(&self, volume_percent: f32) -> Result<f32, String> {
         let state = self.lock_state()?;
         Ok(state.params.set_volume_percent(volume_percent))
+    }
+
+    /// Membaca parameter efek dinamis saat ini.
+    pub fn effects(&self) -> Result<EffectsParams, String> {
+        let state = self.lock_state()?;
+        Ok(state.params.effects.snapshot())
+    }
+
+    /// Mengatur parameter efek dinamis; nilai di-clamp dan dikembalikan.
+    pub fn set_effects(&self, params: EffectsParams) -> Result<EffectsParams, String> {
+        let state = self.lock_state()?;
+        Ok(state.params.effects.apply(&params))
     }
 
     /// Menyalakan/mematikan monitor. Menyalakan tanpa input yang aktif akan
@@ -813,6 +830,8 @@ where
     let params = Arc::clone(params);
     let metrics = Arc::clone(metrics);
     let mut gain = SmoothedGain::new(params.gain_linear(), sample_rate, SMOOTHING_TIME_MS);
+    let mut chain = DynamicsChain::new(sample_rate);
+    let mut was_monitoring = false;
 
     device.build_input_stream::<T, _, _>(
         *config,
@@ -824,6 +843,10 @@ where
             let monitoring = params.gate.load(Ordering::Relaxed) && !params.muted();
             if monitoring {
                 gain.set_target(params.gain_linear());
+                if !was_monitoring {
+                    chain.reset();
+                }
+                chain.set_params(&params.effects.snapshot());
             }
             let mut dropped = 0u64;
 
@@ -844,12 +867,14 @@ where
                 sum_squares += f64::from(mono) * f64::from(mono);
                 frames += 1;
                 if monitoring {
-                    let processed = mono * gain.next_sample();
+                    let mut processed = mono * gain.next_sample();
+                    chain.process(std::slice::from_mut(&mut processed));
                     if producer.try_push(processed).is_err() {
                         dropped += 1;
                     }
                 }
             }
+            was_monitoring = monitoring;
 
             if dropped > 0 {
                 metrics.add_dropped(dropped);
@@ -1319,6 +1344,21 @@ pub async fn get_audio_state(engine: State<'_, AudioEngine>) -> Result<AudioStat
     engine.audio_state()
 }
 
+/// Command Tauri: baca parameter efek dinamis.
+#[tauri::command]
+pub async fn get_effects(engine: State<'_, AudioEngine>) -> Result<EffectsParams, String> {
+    engine.effects()
+}
+
+/// Command Tauri: atur parameter efek dinamis (di-clamp di backend).
+#[tauri::command]
+pub async fn set_effects(
+    engine: State<'_, AudioEngine>,
+    params: EffectsParams,
+) -> Result<EffectsParams, String> {
+    engine.set_effects(params)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1422,6 +1462,30 @@ mod tests {
         engine.set_muted(true).expect("mute");
         let state = engine.audio_state().expect("state audio");
         assert!(state.muted);
+    }
+
+    #[test]
+    fn engine_clamps_effects_and_returns_applied_values() {
+        let engine = AudioEngine::default();
+        let defaults = engine.effects().expect("efek default");
+        assert_eq!(defaults, EffectsParams::default());
+
+        let applied = engine
+            .set_effects(EffectsParams {
+                hpf_frequency: 999.0,
+                gate_threshold: 10.0,
+                compressor_ratio: 99.0,
+                compressor_makeup: -1.0,
+                limiter_ceiling: 5.0,
+                ..EffectsParams::default()
+            })
+            .expect("set efek");
+        assert_eq!(applied.hpf_frequency, 300.0);
+        assert_eq!(applied.gate_threshold, 0.0);
+        assert_eq!(applied.compressor_ratio, 20.0);
+        assert_eq!(applied.compressor_makeup, 0.0);
+        assert_eq!(applied.limiter_ceiling, 0.0);
+        assert_eq!(engine.effects().expect("efek tersimpan"), applied);
     }
 
     #[test]

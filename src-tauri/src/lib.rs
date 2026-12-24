@@ -5,8 +5,8 @@ pub mod recorder;
 
 use audio::device::{list_devices, spawn_device_watcher};
 use audio::engine::{
-    get_audio_state, set_gain, set_monitor_device, set_monitor_enabled, set_monitor_volume,
-    set_mute, start_meter, stop_meter, AudioEngine,
+    get_audio_state, get_effects, set_effects, set_gain, set_monitor_device, set_monitor_enabled,
+    set_monitor_volume, set_mute, start_meter, stop_meter, AudioEngine,
 };
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -26,7 +26,9 @@ pub fn run() {
             set_monitor_enabled,
             set_monitor_device,
             set_monitor_volume,
-            get_audio_state
+            get_audio_state,
+            get_effects,
+            set_effects
         ]);
 
     match builder.build(tauri::generate_context!()) {

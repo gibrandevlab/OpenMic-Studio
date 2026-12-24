@@ -3,6 +3,7 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
   AudioState,
   DeviceLists,
+  EffectsParams,
   MeterPayload,
   MonitorStatus,
 } from "../types";
@@ -79,6 +80,16 @@ export function setMonitorVolume(volumePercent: number): Promise<number> {
 /** Baca ringkasan state audio di backend. */
 export function getAudioState(): Promise<AudioState> {
   return invoke<AudioState>("get_audio_state");
+}
+
+/** Baca parameter efek dinamis dari backend. */
+export function getEffects(): Promise<EffectsParams> {
+  return invoke<EffectsParams>("get_effects");
+}
+
+/** Atur parameter efek dinamis; mengembalikan nilai yang di-clamp backend. */
+export function setEffects(params: EffectsParams): Promise<EffectsParams> {
+  return invoke<EffectsParams>("set_effects", { params });
 }
 
 export function onMonitorStatus(

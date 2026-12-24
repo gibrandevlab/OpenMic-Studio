@@ -2,6 +2,7 @@ import type {
   AudioDeviceInfo,
   EqBand,
   EqPreset,
+  EffectsParams,
   Hotkey,
   NavItem,
   Recording,
@@ -102,14 +103,19 @@ export const EQ_CUSTOM_VALUE = "custom";
 export const EQ_CUSTOM_LABEL = "Kustom";
 export const EQ_GAIN_RANGE = { min: -12, max: 12, step: 0.5 };
 
-export const EFFECT_DEFAULTS = {
+export const EFFECT_DEFAULTS: EffectsParams = {
   hpfEnabled: true,
   hpfFrequency: 80,
   gateEnabled: false,
   gateThreshold: -45,
+  gateAttack: 5,
+  gateRelease: 100,
   compressorEnabled: false,
   compressorThreshold: -18,
   compressorRatio: 3,
+  compressorAttack: 10,
+  compressorRelease: 100,
+  compressorMakeup: 0,
   limiterEnabled: true,
   limiterCeiling: -1,
 };
