@@ -252,6 +252,8 @@ struct SharedParams {
     volume_percent_bits: AtomicU32,
     /// True hanya saat stream output monitor benar-benar aktif.
     gate: AtomicBool,
+    /// True hanya saat stream output virtual mic benar-benar aktif.
+    virtual_mic_gate: AtomicBool,
     effects: SharedEffects,
     eq: SharedEq,
 }
@@ -263,6 +265,7 @@ impl Default for SharedParams {
             muted: AtomicBool::new(false),
             volume_percent_bits: AtomicU32::new(DEFAULT_MONITOR_VOLUME_PERCENT.to_bits()),
             gate: AtomicBool::new(false),
+            virtual_mic_gate: AtomicBool::new(false),
             effects: SharedEffects::new(&EffectsParams::default()),
             eq: SharedEq::default(),
         }
@@ -332,6 +335,8 @@ pub struct AudioState {
     pub monitor_enabled: bool,
     pub monitor_device_id: Option<String>,
     pub monitor_volume_percent: f32,
+    pub virtual_mic_enabled: bool,
+    pub virtual_mic_device_id: Option<String>,
 }
 
 /// Engine audio yang menyimpan stream input dan monitor aktif.
@@ -369,6 +374,7 @@ impl AudioEngine {
         let _ = self.recorder.stop();
         let mut state = self.lock_state()?;
         state.stop_monitor_stream();
+        state.stop_virtual_mic_stream();
         if let Some(mut input) = state.input.take() {
             input.shutdown();
         }
@@ -376,11 +382,12 @@ impl AudioEngine {
     }
 
     /// Menghentikan stream lama lalu memulai stream input untuk `device_id`.
-    /// Bila monitor sedang diinginkan, stream output ikut dipulihkan.
+    /// Bila monitor atau virtual mic sedang diinginkan, stream output ikut dipulihkan.
     pub fn start(&self, device_id: &str, app: AppHandle) -> Result<(), String> {
         let _ = self.recorder.stop();
         let mut state = self.lock_state()?;
         state.stop_monitor_stream();
+        state.stop_virtual_mic_stream();
         if let Some(mut input) = state.input.take() {
             input.shutdown();
         }
@@ -392,8 +399,14 @@ impl AudioEngine {
         )?;
         state.input = Some(input);
         if state.monitor_enabled {
-            if let Err(error) = state.start_monitor_stream(app) {
+            if let Err(error) = state.start_monitor_stream(app.clone()) {
                 state.monitor_enabled = false;
+                return Err(error);
+            }
+        }
+        if state.virtual_mic_enabled {
+            if let Err(error) = state.start_virtual_mic_stream(app) {
+                state.virtual_mic_enabled = false;
                 return Err(error);
             }
         }
@@ -502,6 +515,61 @@ impl AudioEngine {
         Ok(())
     }
 
+    /// Menyalakan/mematikan pengiriman ke Virtual Mic Output.
+    pub fn set_virtual_mic_enabled(&self, enabled: bool, app: AppHandle) -> Result<(), String> {
+        let mut state = self.lock_state()?;
+        if enabled {
+            state.virtual_mic_enabled = true;
+            if state.input.is_none() {
+                return Ok(());
+            }
+            if let Some(virt) = state.virtual_mic.as_ref() {
+                if virt.is_running() {
+                    state.params.virtual_mic_gate.store(true, Ordering::SeqCst);
+                    return Ok(());
+                }
+            }
+            if let Err(error) = state.start_virtual_mic_stream(app) {
+                state.virtual_mic_enabled = false;
+                return Err(error);
+            }
+            Ok(())
+        } else {
+            state.virtual_mic_enabled = false;
+            state.stop_virtual_mic_stream();
+            Ok(())
+        }
+    }
+
+    /// Memilih perangkat output Virtual Mic.
+    pub fn set_virtual_mic_device(&self, device_id: &str, app: AppHandle) -> Result<(), String> {
+        let mut state = self.lock_state()?;
+        let trimmed = device_id.trim();
+        let next = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        };
+        let unchanged = state.virtual_mic_device_id == next;
+        state.virtual_mic_device_id = next;
+        if !state.virtual_mic_enabled || state.input.is_none() {
+            return Ok(());
+        }
+        if unchanged {
+            if let Some(virt) = state.virtual_mic.as_ref() {
+                if virt.is_running() {
+                    return Ok(());
+                }
+            }
+        }
+        state.stop_virtual_mic_stream();
+        if let Err(error) = state.start_virtual_mic_stream(app) {
+            state.virtual_mic_enabled = false;
+            return Err(error);
+        }
+        Ok(())
+    }
+
     /// Ringkasan state audio untuk sinkronisasi/debug.
     pub fn audio_state(&self) -> Result<AudioState, String> {
         let state = self.lock_state()?;
@@ -511,6 +579,8 @@ impl AudioEngine {
             monitor_enabled: state.monitor_enabled,
             monitor_device_id: state.monitor_device_id.clone(),
             monitor_volume_percent: state.params.volume_percent(),
+            virtual_mic_enabled: state.virtual_mic_enabled,
+            virtual_mic_device_id: state.virtual_mic_device_id.clone(),
         })
     }
 }
@@ -521,6 +591,9 @@ struct EngineState {
     monitor: Option<ActiveMonitor>,
     monitor_enabled: bool,
     monitor_device_id: Option<String>,
+    virtual_mic: Option<ActiveMonitor>,
+    virtual_mic_enabled: bool,
+    virtual_mic_device_id: Option<String>,
 }
 
 impl Default for EngineState {
@@ -531,6 +604,9 @@ impl Default for EngineState {
             monitor: None,
             monitor_enabled: false,
             monitor_device_id: None,
+            virtual_mic: None,
+            virtual_mic_enabled: false,
+            virtual_mic_device_id: None,
         }
     }
 }
@@ -550,6 +626,23 @@ impl EngineState {
     fn return_consumer(&self, consumer: HeapCons<f32>) {
         if let Some(input) = self.input.as_ref() {
             if let Ok(mut slot) = input.consumer_slot.lock() {
+                *slot = Some(consumer);
+            }
+        }
+    }
+
+    fn stop_virtual_mic_stream(&mut self) {
+        self.params.virtual_mic_gate.store(false, Ordering::SeqCst);
+        if let Some(mut virt) = self.virtual_mic.take() {
+            if let Some(consumer) = virt.shutdown() {
+                self.return_virtual_consumer(consumer);
+            }
+        }
+    }
+
+    fn return_virtual_consumer(&self, consumer: HeapCons<f32>) {
+        if let Some(input) = self.input.as_ref() {
+            if let Ok(mut slot) = input.virtual_consumer_slot.lock() {
                 *slot = Some(consumer);
             }
         }
@@ -592,11 +685,66 @@ impl EngineState {
             Arc::clone(&self.params),
             Arc::clone(&metrics),
             app,
+            OutputRole::Monitor,
         );
         match spawned {
             Ok(monitor) => {
                 self.monitor = Some(monitor);
                 self.params.gate.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+            Err(error) => {
+                if let Some(consumer) = consumer_slot.lock().ok().and_then(|mut slot| slot.take()) {
+                    if let Ok(mut slot) = input_slot.lock() {
+                        *slot = Some(consumer);
+                    }
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Membuat stream output virtual mic untuk perangkat kabel virtual yang dipilih.
+    fn start_virtual_mic_stream(&mut self, app: AppHandle) -> Result<(), String> {
+        self.stop_virtual_mic_stream();
+        let Some(input) = self.input.as_ref() else {
+            return Err("Input belum aktif. Pilih mikrofon lalu coba lagi.".to_string());
+        };
+        let Some(device_id) = self.virtual_mic_device_id.clone() else {
+            return Err("Pilih perangkat output virtual mic terlebih dahulu.".to_string());
+        };
+        let input_rate = input.sample_rate;
+        let metrics = Arc::clone(&input.virtual_metrics);
+        let input_slot = Arc::clone(&input.virtual_consumer_slot);
+        let consumer = {
+            let mut slot = input_slot
+                .lock()
+                .map_err(|_| "Buffer virtual mic tidak dapat diakses.".to_string())?;
+            slot.take()
+                .ok_or_else(|| "Buffer virtual mic sedang tidak tersedia.".to_string())?
+        };
+
+        let consumer_slot = Arc::new(Mutex::new(Some(consumer)));
+        if let Ok(mut slot) = consumer_slot.lock() {
+            if let Some(consumer) = slot.as_mut() {
+                consumer.clear();
+            }
+        }
+        metrics.reset();
+
+        let spawned = spawn_monitor(
+            Some(device_id.as_str()),
+            input_rate,
+            Arc::clone(&consumer_slot),
+            Arc::clone(&self.params),
+            Arc::clone(&metrics),
+            app,
+            OutputRole::VirtualMic,
+        );
+        match spawned {
+            Ok(virt) => {
+                self.virtual_mic = Some(virt);
+                self.params.virtual_mic_gate.store(true, Ordering::SeqCst);
                 Ok(())
             }
             Err(error) => {
@@ -620,6 +768,8 @@ struct ActiveInput {
     sample_rate: u32,
     metrics: Arc<MonitorMetrics>,
     consumer_slot: Arc<Mutex<Option<HeapCons<f32>>>>,
+    virtual_metrics: Arc<MonitorMetrics>,
+    virtual_consumer_slot: Arc<Mutex<Option<HeapCons<f32>>>>,
 }
 
 impl ActiveInput {
@@ -693,10 +843,16 @@ fn spawn_input_stream(
     let slot = Arc::new(MeterSlot::default());
     let metrics = Arc::new(MonitorMetrics::default());
     let consumer_slot = Arc::new(Mutex::new(None));
+    let virtual_metrics = Arc::new(MonitorMetrics::default());
+    let virtual_consumer_slot = Arc::new(Mutex::new(None));
     let (producer, consumer) = HeapRb::<f32>::new(RING_CAPACITY_SAMPLES).split();
+    let (virt_producer, virt_consumer) = HeapRb::<f32>::new(RING_CAPACITY_SAMPLES).split();
     let (rec_producer, rec_consumer) = HeapRb::<f32>::new(RECORDER_RING_CAPACITY).split();
     if let Ok(mut guard) = consumer_slot.lock() {
         *guard = Some(consumer);
+    }
+    if let Ok(mut guard) = virtual_consumer_slot.lock() {
+        *guard = Some(virt_consumer);
     }
     let (stop_tx, stop_rx) = mpsc::channel::<()>();
     let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<u32, String>>(1);
@@ -715,6 +871,7 @@ fn spawn_input_stream(
                 &thread_running,
                 &thread_slot,
                 producer,
+                virt_producer,
                 rec_producer,
                 &thread_params,
                 &thread_metrics,
@@ -778,6 +935,8 @@ fn spawn_input_stream(
         sample_rate,
         metrics,
         consumer_slot,
+        virtual_metrics,
+        virtual_consumer_slot,
     })
 }
 
@@ -796,6 +955,7 @@ fn open_input_stream(
     running: &Arc<AtomicBool>,
     slot: &Arc<MeterSlot>,
     producer: HeapProd<f32>,
+    virt_producer: HeapProd<f32>,
     rec_producer: HeapProd<f32>,
     params: &Arc<SharedParams>,
     metrics: &Arc<MonitorMetrics>,
@@ -843,6 +1003,7 @@ fn open_input_stream(
             slot,
             running,
             producer,
+            virt_producer,
             rec_producer,
             params,
             metrics,
@@ -856,6 +1017,7 @@ fn open_input_stream(
             slot,
             running,
             producer,
+            virt_producer,
             rec_producer,
             params,
             metrics,
@@ -869,6 +1031,7 @@ fn open_input_stream(
             slot,
             running,
             producer,
+            virt_producer,
             rec_producer,
             params,
             metrics,
@@ -926,6 +1089,7 @@ fn build_input_stream<T>(
     slot: &Arc<MeterSlot>,
     running: &Arc<AtomicBool>,
     mut producer: HeapProd<f32>,
+    mut virt_producer: HeapProd<f32>,
     mut rec_producer: HeapProd<f32>,
     params: &Arc<SharedParams>,
     metrics: &Arc<MonitorMetrics>,
@@ -954,11 +1118,14 @@ where
             let mut frames = 0usize;
             let mut clipped = false;
             let monitor_enabled = params.gate.load(Ordering::Relaxed);
+            let virtual_enabled = params.virtual_mic_gate.load(Ordering::Relaxed);
             let muted = params.muted();
             let monitoring = monitor_enabled && !muted;
+            let virtual_sending = virtual_enabled && !muted;
             let recording = recorder.is_capturing();
             let source_processed = recorder.is_source_processed();
-            let need_processing = !muted && (monitor_enabled || (recording && source_processed));
+            let need_processing =
+                !muted && (monitor_enabled || virtual_enabled || (recording && source_processed));
             if need_processing {
                 gain.set_target(params.gain_linear());
                 if !was_processing {
@@ -999,6 +1166,9 @@ where
                 }
                 if monitoring && producer.try_push(processed).is_err() {
                     dropped += 1;
+                }
+                if virtual_sending {
+                    let _ = virt_producer.try_push(processed);
                 }
                 if recording {
                     // Mute membungkam rekaman juga; sumber raw = sebelum gain.
@@ -1048,6 +1218,13 @@ where
 
 /// Membuka stream output monitor di thread khusus dan mengembalikan handle
 /// setelah stream berhasil berjalan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OutputRole {
+    Monitor,
+    VirtualMic,
+}
+
+#[allow(clippy::too_many_arguments)]
 fn spawn_monitor(
     device_id: Option<&str>,
     input_rate: u32,
@@ -1055,6 +1232,7 @@ fn spawn_monitor(
     params: Arc<SharedParams>,
     metrics: Arc<MonitorMetrics>,
     app: AppHandle,
+    role: OutputRole,
 ) -> Result<ActiveMonitor, String> {
     let running = Arc::new(AtomicBool::new(true));
     let failed = Arc::new(AtomicBool::new(false));
@@ -1067,8 +1245,12 @@ fn spawn_monitor(
     let thread_slot = Arc::clone(&consumer_slot);
     let thread_params = Arc::clone(&params);
     let thread_metrics = Arc::clone(&metrics);
+    let thread_name = match role {
+        OutputRole::Monitor => "monitor-output",
+        OutputRole::VirtualMic => "virtual-mic-output",
+    };
     let stream_thread = thread::Builder::new()
-        .name("monitor-output".to_string())
+        .name(thread_name.to_string())
         .spawn(move || {
             let opened = open_output_stream(
                 thread_device_id.as_deref(),
@@ -1078,6 +1260,7 @@ fn spawn_monitor(
                 &thread_slot,
                 &thread_params,
                 &thread_metrics,
+                role,
             );
             match opened {
                 Ok((stream, output_rate)) => {
@@ -1087,7 +1270,14 @@ fn spawn_monitor(
                     wait_for_stop(&thread_running, &stop_rx);
                     drop(stream);
                     if thread_failed.load(Ordering::SeqCst) {
-                        thread_params.gate.store(false, Ordering::SeqCst);
+                        match role {
+                            OutputRole::Monitor => {
+                                thread_params.gate.store(false, Ordering::SeqCst)
+                            }
+                            OutputRole::VirtualMic => thread_params
+                                .virtual_mic_gate
+                                .store(false, Ordering::SeqCst),
+                        }
                     }
                 }
                 Err(error) => {
@@ -1096,7 +1286,7 @@ fn spawn_monitor(
                 }
             }
         })
-        .map_err(|error| format!("Gagal memulai thread monitor: {error}"))?;
+        .map_err(|error| format!("Gagal memulai thread output: {error}"))?;
 
     let output_rate = match ready_rx.recv_timeout(STARTUP_TIMEOUT) {
         Ok(Ok(output_rate)) => output_rate,
@@ -1114,29 +1304,33 @@ fn spawn_monitor(
         }
     };
 
-    let status_running = Arc::clone(&running);
-    let status_failed = Arc::clone(&failed);
-    let status_metrics = Arc::clone(&metrics);
-    let status_app = app;
-    let status_thread = match thread::Builder::new()
-        .name("monitor-status".to_string())
-        .spawn(move || {
-            emit_monitor_status(
-                status_app,
-                status_metrics,
-                status_running,
-                status_failed,
-                input_rate,
-                output_rate,
-            )
-        }) {
-        Ok(handle) => handle,
-        Err(error) => {
-            running.store(false, Ordering::SeqCst);
-            let _ = stop_tx.send(());
-            let _ = stream_thread.join();
-            return Err(format!("Gagal memulai thread status monitor: {error}"));
+    let status_thread = if role == OutputRole::Monitor {
+        let status_running = Arc::clone(&running);
+        let status_failed = Arc::clone(&failed);
+        let status_metrics = Arc::clone(&metrics);
+        let status_app = app;
+        match thread::Builder::new()
+            .name("monitor-status".to_string())
+            .spawn(move || {
+                emit_monitor_status(
+                    status_app,
+                    status_metrics,
+                    status_running,
+                    status_failed,
+                    input_rate,
+                    output_rate,
+                )
+            }) {
+            Ok(handle) => Some(handle),
+            Err(error) => {
+                running.store(false, Ordering::SeqCst);
+                let _ = stop_tx.send(());
+                let _ = stream_thread.join();
+                return Err(format!("Gagal memulai thread status monitor: {error}"));
+            }
         }
+    } else {
+        None
     };
 
     Ok(ActiveMonitor {
@@ -1144,7 +1338,7 @@ fn spawn_monitor(
         failed,
         stop_tx,
         stream_thread: Some(stream_thread),
-        status_thread: Some(status_thread),
+        status_thread,
         consumer_slot,
     })
 }
@@ -1158,6 +1352,7 @@ fn open_output_stream(
     consumer_slot: &Arc<Mutex<Option<HeapCons<f32>>>>,
     params: &Arc<SharedParams>,
     metrics: &Arc<MonitorMetrics>,
+    role: OutputRole,
 ) -> Result<(cpal::Stream, u32), String> {
     let host = cpal::default_host();
     let device = match device_id.map(str::trim).filter(|id| !id.is_empty()) {
@@ -1194,6 +1389,7 @@ fn open_output_stream(
             consumer_slot,
             params,
             metrics,
+            role,
         ),
         SampleFormat::I16 => build_output_stream::<i16>(
             &device,
@@ -1206,6 +1402,7 @@ fn open_output_stream(
             consumer_slot,
             params,
             metrics,
+            role,
         ),
         SampleFormat::U16 => build_output_stream::<u16>(
             &device,
@@ -1218,6 +1415,7 @@ fn open_output_stream(
             consumer_slot,
             params,
             metrics,
+            role,
         ),
         other => return Err(unsupported_output_sample_format(other)),
     }
@@ -1241,6 +1439,7 @@ fn build_output_stream<T>(
     consumer_slot: &Arc<Mutex<Option<HeapCons<f32>>>>,
     params: &Arc<SharedParams>,
     metrics: &Arc<MonitorMetrics>,
+    role: OutputRole,
 ) -> Result<cpal::Stream, cpal::Error>
 where
     T: cpal::SizedSample + F32ToSample,
@@ -1251,7 +1450,12 @@ where
     let error_running = Arc::clone(running);
     let error_failed = Arc::clone(failed);
     let mut resampler = MonitorResampler::new(input_rate, output_rate);
-    let mut volume = SmoothedGain::new(params.volume_linear(), output_rate, SMOOTHING_TIME_MS);
+    let initial_vol = if role == OutputRole::Monitor {
+        params.volume_linear()
+    } else {
+        1.0
+    };
+    let mut volume = SmoothedGain::new(initial_vol, output_rate, SMOOTHING_TIME_MS);
 
     device.build_output_stream::<T, _, _>(
         *config,
@@ -1266,7 +1470,11 @@ where
                 return;
             };
 
-            if params.muted() || !params.gate.load(Ordering::Relaxed) {
+            let gate_open = match role {
+                OutputRole::Monitor => params.gate.load(Ordering::Relaxed),
+                OutputRole::VirtualMic => params.virtual_mic_gate.load(Ordering::Relaxed),
+            };
+            if params.muted() || !gate_open {
                 consumer.clear();
                 resampler.reset();
                 write_silence(data);
@@ -1274,7 +1482,11 @@ where
                 return;
             }
 
-            volume.set_target(percent_to_linear(params.volume_percent()));
+            if role == OutputRole::Monitor {
+                volume.set_target(percent_to_linear(params.volume_percent()));
+            } else {
+                volume.set_target(1.0);
+            }
             let fill_before = consumer.occupied_len();
             let high_water = resampler.target_fill().saturating_mul(MAX_QUEUED_FACTOR);
             let fill_before = if fill_before > high_water {
@@ -1491,6 +1703,26 @@ pub async fn set_monitor_volume(
     volume_percent: f32,
 ) -> Result<f32, String> {
     engine.set_monitor_volume(volume_percent)
+}
+
+/// Command Tauri: nyalakan/matikan pengiriman ke Virtual Mic Output.
+#[tauri::command]
+pub async fn set_virtual_mic_enabled(
+    engine: State<'_, AudioEngine>,
+    app: AppHandle,
+    enabled: bool,
+) -> Result<(), String> {
+    engine.set_virtual_mic_enabled(enabled, app)
+}
+
+/// Command Tauri: pilih perangkat output Virtual Mic.
+#[tauri::command]
+pub async fn set_virtual_mic_device(
+    engine: State<'_, AudioEngine>,
+    app: AppHandle,
+    device_id: String,
+) -> Result<(), String> {
+    engine.set_virtual_mic_device(&device_id, app)
 }
 
 /// Command Tauri: baca ringkasan state audio.

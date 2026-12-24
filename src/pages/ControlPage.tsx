@@ -1,5 +1,6 @@
 import {
   AudioLines,
+  Cable,
   Gauge,
   Headphones,
   Mic,
@@ -37,6 +38,10 @@ interface ControlPageProps {
   monitorVolume: number;
   onMonitorVolumeChange: (volume: number) => void;
   monitorStatus: MonitorStatus | null;
+  virtualMicEnabled: boolean;
+  onVirtualMicEnabledChange: (enabled: boolean) => void;
+  virtualMicOutputId: string;
+  onVirtualMicOutputChange: (deviceId: string) => void;
 }
 
 const MIN_DB = -60;
@@ -114,6 +119,10 @@ export function ControlPage({
   monitorVolume,
   onMonitorVolumeChange,
   monitorStatus,
+  virtualMicEnabled,
+  onVirtualMicEnabledChange,
+  virtualMicOutputId,
+  onVirtualMicOutputChange,
 }: ControlPageProps) {
   const clipping = meter?.clipping ?? false;
 
@@ -140,6 +149,35 @@ export function ControlPage({
   if (outputOptions.length === 0) {
     outputOptions.push({ value: "", label: "Tidak ada perangkat output" });
   }
+
+  const virtualOutputs = outputs.filter((output) => output.isVirtual);
+  const selectedVirtualOutput = outputs.find(
+    (output) => output.id === virtualMicOutputId,
+  );
+  const virtualOutputDisconnected =
+    virtualMicOutputId !== "" && selectedVirtualOutput === undefined;
+  const virtualOutputOptions = outputs.map((output) => ({
+    value: output.id,
+    label: output.isVirtual
+      ? `${output.name} (virtual)`
+      : output.isDefault
+        ? `${output.name} (default)`
+        : output.name,
+  }));
+  if (virtualOutputOptions.length === 0) {
+    virtualOutputOptions.push({
+      value: "",
+      label: "Tidak ada perangkat output",
+    });
+  } else if (virtualMicOutputId === "") {
+    virtualOutputOptions.unshift({
+      value: "",
+      label: "Pilih perangkat kabel virtual…",
+    });
+  }
+  const virtualToggleDisabled =
+    !virtualMicEnabled &&
+    (!connected || virtualMicOutputId === "" || virtualOutputDisconnected);
 
   let monitorStateText: string | null = null;
   if (monitorEnabled) {
@@ -292,6 +330,46 @@ export function ControlPage({
               {monitorStateText}
             </p>
           ) : null}
+        </Card>
+
+        <Card title="Virtual Mic Output" icon={<Cable size={16} />}>
+          <Toggle
+            label="Kirim ke Virtual Mic"
+            description="Kirim suara terproses ke perangkat kabel virtual agar bisa dipilih di Discord, Zoom, atau OBS. Terpisah dari monitor headphone."
+            checked={virtualMicEnabled}
+            onChange={onVirtualMicEnabledChange}
+            disabled={virtualToggleDisabled}
+          />
+          <div className="mt-2">
+            <Select
+              label="Perangkat target"
+              value={virtualMicOutputId}
+              options={virtualOutputOptions}
+              onChange={onVirtualMicOutputChange}
+              disabled={outputs.length === 0}
+              hint={
+                virtualOutputs.length > 0
+                  ? `${virtualOutputs.length} perangkat kabel virtual terdeteksi.`
+                  : "Belum ada kabel virtual terdeteksi."
+              }
+            />
+          </div>
+          {virtualOutputs.length === 0 ? (
+            <p className="mt-2 rounded-lg border border-white/10 bg-[#11141a] px-3 py-2 text-xs leading-5 text-slate-400">
+              Pasang kabel virtual terlebih dahulu:{" "}
+              <strong className="text-slate-200">VB-CABLE</strong> (Windows,
+              pilih <code className="text-slate-300">CABLE Input</code>),{" "}
+              <strong className="text-slate-200">BlackHole</strong> (macOS),
+              atau virtual sink{" "}
+              <strong className="text-slate-200">PipeWire/PulseAudio</strong>{" "}
+              (Linux).
+            </p>
+          ) : (
+            <p className="mt-2 text-xs leading-5 text-slate-400">
+              Di Discord/Zoom/OBS, pilih pasangan input dari kabel virtual ini
+              (mis. <code className="text-slate-300">CABLE Output</code>).
+            </p>
+          )}
         </Card>
 
         <Card title="Mute" icon={<MicOff size={16} />}>

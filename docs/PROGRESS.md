@@ -46,5 +46,6 @@
 
 ## Verifikasi lokal (Windows)
 - `npm run build`: lulus.
-- `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`: lulus (82 tes).
+- `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`: lulus (83 tes).
 - `npm run tauri build`: lulus (bundle MSI + NSIS).
+- Virtual Mic Output (ring buffer SPSC kedua, deteksi VB-CABLE/BlackHole/PipeWire, helper Linux `pactl`, UI Control & Settings): selesai secara lokal; belum diuji dengan VB-CABLE/Discord nyata.

@@ -7,10 +7,11 @@ pub mod library;
 pub mod recorder;
 pub mod tray;
 
-use audio::device::{list_devices, spawn_device_watcher};
+use audio::device::{create_linux_virtual_mic, list_devices, spawn_device_watcher};
 use audio::engine::{
     get_audio_state, get_effects, get_eq, set_effects, set_eq, set_gain, set_monitor_device,
-    set_monitor_enabled, set_monitor_volume, set_mute, start_meter, stop_meter, AudioEngine,
+    set_monitor_enabled, set_monitor_volume, set_mute, set_virtual_mic_device,
+    set_virtual_mic_enabled, start_meter, stop_meter, AudioEngine,
 };
 use export::{export_recording, ffmpeg_available};
 use hotkey::{get_hotkey_status, set_mute_hotkey};
@@ -47,6 +48,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             list_devices,
+            create_linux_virtual_mic,
             start_meter,
             stop_meter,
             set_gain,
@@ -54,6 +56,8 @@ pub fn run() {
             set_monitor_enabled,
             set_monitor_device,
             set_monitor_volume,
+            set_virtual_mic_enabled,
+            set_virtual_mic_device,
             get_audio_state,
             get_effects,
             set_effects,

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   AudioLines,
+  Cable,
   Keyboard,
   Mic,
   Pencil,
@@ -12,6 +13,7 @@ import {
 import { PageHeader } from "../components/PageHeader";
 import { Card } from "../components/ui/Card";
 import { Select } from "../components/ui/Select";
+import { Toggle } from "../components/ui/Toggle";
 import {
   APP_NAME,
   APP_VERSION,
@@ -43,6 +45,11 @@ interface SettingsPageProps {
   hotkey: HotkeyStatus;
   onHotkeyChange: (shortcut: string) => Promise<void>;
   device: AudioDeviceInfo | undefined;
+  outputs: AudioDeviceInfo[];
+  virtualMicEnabled: boolean;
+  onVirtualMicEnabledChange: (enabled: boolean) => void;
+  virtualMicOutputId: string;
+  onVirtualMicOutputChange: (deviceId: string) => void;
 }
 
 const DEFAULT_SETTINGS: AppSettings = {
@@ -74,6 +81,11 @@ export function SettingsPage({
   hotkey,
   onHotkeyChange,
   device,
+  outputs,
+  virtualMicEnabled,
+  onVirtualMicEnabledChange,
+  virtualMicOutputId,
+  onVirtualMicOutputChange,
 }: SettingsPageProps) {
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
   const [settingsError, setSettingsError] = useState<string | null>(null);
@@ -324,6 +336,39 @@ export function SettingsPage({
               {settingsError}
             </p>
           ) : null}
+        </Card>
+
+        <Card title="Virtual Mic Output" icon={<Cable size={16} />}>
+          <Toggle
+            label="Kirim ke Virtual Mic"
+            description="Jalur output terpisah untuk Discord, Zoom, atau OBS."
+            checked={virtualMicEnabled}
+            onChange={onVirtualMicEnabledChange}
+            disabled={!virtualMicEnabled && virtualMicOutputId === ""}
+          />
+          <div className="mt-2">
+            <Select
+              label="Perangkat target"
+              value={virtualMicOutputId}
+              options={[
+                ...(virtualMicOutputId === ""
+                  ? [{ value: "", label: "Pilih perangkat kabel virtual…" }]
+                  : []),
+                ...outputs.map((output) => ({
+                  value: output.id,
+                  label: output.isVirtual
+                    ? `${output.name} (virtual)`
+                    : output.name,
+                })),
+              ]}
+              onChange={onVirtualMicOutputChange}
+              disabled={outputs.length === 0}
+            />
+          </div>
+          <p className="mt-2 text-[11px] leading-5 text-slate-500">
+            Windows: VB-CABLE (CABLE Input/Output) · macOS: BlackHole · Linux:
+            virtual sink PipeWire/PulseAudio.
+          </p>
         </Card>
 
         <Card title="Preset EQ + DSP" icon={<SlidersHorizontal size={16} />}>

@@ -15,6 +15,7 @@ export interface AudioDeviceInfo {
   id: string;
   name: string;
   isDefault: boolean;
+  isVirtual?: boolean;
   sampleRates: number[];
   channels: number;
   bufferSizes: number[];
@@ -52,6 +53,8 @@ export interface AudioState {
   monitorEnabled: boolean;
   monitorDeviceId: string | null;
   monitorVolumePercent: number;
+  virtualMicEnabled: boolean;
+  virtualMicDeviceId: string | null;
 }
 
 /** Parameter efek dinamis di backend (camelCase sesuai serde). */

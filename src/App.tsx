@@ -25,6 +25,8 @@ import {
   setMonitorVolume,
   setMute,
   setMuteHotkey,
+  setVirtualMicDevice,
+  setVirtualMicEnabled,
   startMeter,
   stopMeter,
 } from "./lib/tauri";
@@ -83,8 +85,11 @@ function App() {
   const [monitorStatus, setMonitorStatus] = useState<MonitorStatus | null>(
     null,
   );
+  const [virtualMicEnabled, setVirtualMicEnabledState] = useState(false);
+  const [virtualMicOutputId, setVirtualMicOutputId] = useState("");
   const meterQueue = useRef<Promise<void>>(Promise.resolve());
   const monitorQueue = useRef<Promise<void>>(Promise.resolve());
+  const virtualMicQueue = useRef<Promise<void>>(Promise.resolve());
 
   // Operasi start/stop meter dijalankan berurutan agar start device baru tidak
   // mendahului stop device lama.
@@ -96,6 +101,12 @@ function App() {
   // cepat tidak membuat backend memakai perangkat yang salah.
   const enqueueMonitorOp = useCallback((operation: () => Promise<void>) => {
     monitorQueue.current = monitorQueue.current.then(operation).catch(() => {});
+  }, []);
+
+  const enqueueVirtualMicOp = useCallback((operation: () => Promise<void>) => {
+    virtualMicQueue.current = virtualMicQueue.current
+      .then(operation)
+      .catch(() => {});
   }, []);
 
   const applyDeviceLists = useCallback((lists: DeviceLists) => {
@@ -110,6 +121,12 @@ function App() {
     setSelectedOutputId((previous) =>
       previous === "" ? selectInitialDevice(lists.outputs) : previous,
     );
+    setVirtualMicOutputId((previous) => {
+      if (previous !== "") {
+        return previous;
+      }
+      return lists.outputs.find((device) => device.isVirtual)?.id ?? "";
+    });
   }, []);
 
   useEffect(() => {
@@ -419,6 +436,46 @@ function App() {
     };
   }, [monitorEnabled, enqueueMonitorOp]);
 
+  useEffect(() => {
+    if (!isTauriRuntime() || virtualMicOutputId === "") {
+      return;
+    }
+    let cancelled = false;
+    enqueueVirtualMicOp(async () => {
+      try {
+        await setVirtualMicDevice(virtualMicOutputId);
+      } catch (error) {
+        if (!cancelled) {
+          setMeterError(toErrorMessage(error));
+          setVirtualMicEnabledState(false);
+        }
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [virtualMicOutputId, enqueueVirtualMicOp]);
+
+  useEffect(() => {
+    if (!isTauriRuntime()) {
+      return;
+    }
+    let cancelled = false;
+    enqueueVirtualMicOp(async () => {
+      try {
+        await setVirtualMicEnabled(virtualMicEnabled);
+      } catch (error) {
+        if (!cancelled) {
+          setMeterError(toErrorMessage(error));
+          setVirtualMicEnabledState(false);
+        }
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [virtualMicEnabled, enqueueVirtualMicOp]);
+
   const selectedDevice = devices.find(
     (device) => device.id === selectedDeviceId,
   );
@@ -504,6 +561,16 @@ function App() {
     setSelectedOutputId(deviceId);
   }, []);
 
+  const handleVirtualMicEnabledChange = useCallback((enabled: boolean) => {
+    setMeterError(null);
+    setVirtualMicEnabledState(enabled);
+  }, []);
+
+  const handleVirtualMicOutputChange = useCallback((deviceId: string) => {
+    setMeterError(null);
+    setVirtualMicOutputId(deviceId);
+  }, []);
+
   return (
     <div className="flex h-screen flex-col overflow-hidden bg-canvas text-slate-100">
       <TopBar
@@ -559,6 +626,10 @@ function App() {
                 monitorVolume={monitorVolume}
                 onMonitorVolumeChange={setMonitorVolumeState}
                 monitorStatus={monitorStatus}
+                virtualMicEnabled={virtualMicEnabled}
+                onVirtualMicEnabledChange={handleVirtualMicEnabledChange}
+                virtualMicOutputId={virtualMicOutputId}
+                onVirtualMicOutputChange={handleVirtualMicOutputChange}
               />
             </div>
             <div hidden={activeTab !== "equalizer"}>
@@ -578,6 +649,11 @@ function App() {
                 hotkey={hotkey}
                 onHotkeyChange={handleHotkeyChange}
                 device={activeDevice}
+                outputs={outputs}
+                virtualMicEnabled={virtualMicEnabled}
+                onVirtualMicEnabledChange={handleVirtualMicEnabledChange}
+                virtualMicOutputId={virtualMicOutputId}
+                onVirtualMicOutputChange={handleVirtualMicOutputChange}
               />
             </div>
           </div>

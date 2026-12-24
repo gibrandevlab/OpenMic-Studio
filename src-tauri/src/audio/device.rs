@@ -33,10 +33,72 @@ pub struct DeviceInfo {
     pub id: String,
     pub name: String,
     pub is_default: bool,
+    pub is_virtual: bool,
     pub sample_rates: Vec<u32>,
     pub channels: u16,
     /// Ukuran buffer yang didukung perangkat (kosong = hanya default perangkat).
     pub buffer_sizes: Vec<u32>,
+}
+
+/// Deteksi nama perangkat kabel audio virtual umum lintas OS.
+pub fn is_virtual_audio_name(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    const KEYWORDS: &[&str] = &[
+        "cable input",
+        "cable output",
+        "vb-audio",
+        "vb-cable",
+        "voicemeeter",
+        "blackhole",
+        "loopback",
+        "soundflower",
+        "virtual",
+        "openmic",
+        "null sink",
+    ];
+    KEYWORDS.iter().any(|keyword| lower.contains(keyword))
+}
+
+/// Command Tauri (Linux): buat virtual sink + source "OpenMic Studio Mic"
+/// lewat `pactl` (PipeWire/PulseAudio).
+#[tauri::command]
+pub fn create_linux_virtual_mic() -> Result<String, String> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::process::Command;
+        let sink_out = Command::new("pactl")
+            .args([
+                "load-module",
+                "module-null-sink",
+                "sink_name=OpenMicStudioSink",
+                "sink_properties=device.description=OpenMic_Studio_Virtual_Sink",
+            ])
+            .output()
+            .map_err(|error| format!("Gagal menjalankan pactl: {error}"))?;
+        if !sink_out.status.success() {
+            let stderr = String::from_utf8_lossy(&sink_out.stderr);
+            return Err(format!("Gagal membuat virtual sink: {stderr}"));
+        }
+        let source_out = Command::new("pactl")
+            .args([
+                "load-module",
+                "module-remap-source",
+                "master=OpenMicStudioSink.monitor",
+                "source_name=OpenMicStudioMic",
+                "source_properties=device.description=OpenMic_Studio_Mic",
+            ])
+            .output()
+            .map_err(|error| format!("Gagal menjalankan pactl: {error}"))?;
+        if !source_out.status.success() {
+            let stderr = String::from_utf8_lossy(&source_out.stderr);
+            return Err(format!("Gagal membuat virtual source: {stderr}"));
+        }
+        Ok("OpenMicStudioSink".to_string())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Err("Pembuatan virtual mic otomatis hanya tersedia di Linux.".to_string())
+    }
 }
 
 /// Daftar perangkat input dan output.
@@ -152,6 +214,7 @@ fn collect_device_info(
         id: id.to_string(),
         name: name.to_string(),
         is_default,
+        is_virtual: is_virtual_audio_name(name),
         sample_rates,
         channels,
         buffer_sizes,
@@ -268,16 +331,28 @@ mod tests {
             id: "wasapi:mic-1".to_string(),
             name: "USB Mic".to_string(),
             is_default: true,
+            is_virtual: false,
             sample_rates: vec![48_000],
             channels: 2,
             buffer_sizes: vec![128, 256, 512],
         };
         let value = serde_json::to_value(&info).expect("serialisasi DeviceInfo");
         assert_eq!(value["isDefault"], true);
+        assert_eq!(value["isVirtual"], false);
         assert_eq!(value["sampleRates"][0], 48_000);
         assert_eq!(value["channels"], 2);
         assert_eq!(value["bufferSizes"][1], 256);
         assert!(value.get("is_default").is_none());
+    }
+
+    #[test]
+    fn detects_virtual_audio_device_names() {
+        assert!(is_virtual_audio_name(
+            "CABLE Input (VB-Audio Virtual Cable)"
+        ));
+        assert!(is_virtual_audio_name("BlackHole 2ch"));
+        assert!(is_virtual_audio_name("OpenMic_Studio_Virtual_Sink"));
+        assert!(!is_virtual_audio_name("Speaker (Realtek(R) Audio)"));
     }
 
     #[test]

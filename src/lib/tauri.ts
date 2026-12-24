@@ -91,6 +91,21 @@ export function setMonitorVolume(volumePercent: number): Promise<number> {
   return invoke<number>("set_monitor_volume", { volumePercent });
 }
 
+/** Nyalakan/matikan pengiriman ke Virtual Mic Output. */
+export function setVirtualMicEnabled(enabled: boolean): Promise<void> {
+  return invoke<void>("set_virtual_mic_enabled", { enabled });
+}
+
+/** Pilih perangkat output Virtual Mic. */
+export function setVirtualMicDevice(deviceId: string): Promise<void> {
+  return invoke<void>("set_virtual_mic_device", { deviceId });
+}
+
+/** Linux: buat virtual sink + source "OpenMic Studio Mic" lewat pactl. */
+export function createLinuxVirtualMic(): Promise<string> {
+  return invoke<string>("create_linux_virtual_mic");
+}
+
 /** Baca ringkasan state audio di backend. */
 export function getAudioState(): Promise<AudioState> {
   return invoke<AudioState>("get_audio_state");
