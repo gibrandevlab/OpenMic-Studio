@@ -19,14 +19,15 @@
 - Versi terkunci: Tauri 2.13.1, tauri-build 2.8.1, React 19.3.1, TypeScript 7.1.2, Vite 8.4.5, Tailwind 4.3.5, lucide-react 1.96.0, Rust edition 2021.
 - CSP masih `null` seperti template; ditinjau ulang saat command/API ditambahkan.
 - `run()` mencatat error tanpa `unwrap`/`panic`.
+- Repo GitHub memakai object format SHA-256; repo lokal diinisialisasi dengan format yang sama agar bisa di-push.
 
 ## Masalah terbuka
-- Repo belum memiliki remote Git, sehingga commit belum dapat di-push. Perlu `git remote add origin <url>` lalu `git push -u origin main`.
+- Tidak ada.
 
 ## Belum diuji
 - macOS: Info.plist, entitlement audio-input, dan build di Mac belum dijalankan.
 - Linux: build/CI dengan WebKitGTK 4.1 dan `libasound2-dev` belum dijalankan.
-- CI GitHub Actions belum berjalan karena belum ada remote.
+- CI GitHub Actions masih dalam antrean; workflow sudah memakai `actions/checkout@v7` agar mendukung repo SHA-256.
 
 ## Verifikasi lokal (Windows)
 - `npm run build`: lulus.
