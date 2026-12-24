@@ -1,10 +1,15 @@
-//! Engine input audio: membuka stream input di thread khusus (karena `Stream`
-//! tidak selalu `Send`), mengonversi sampel ke mono, lalu mengirim level meter
-//! ke UI ±30 FPS dari thread non-audio.
+//! Engine audio: stream input, gain/mute, monitor output, dan meter.
+//!
+//! Alur monitor: callback input (downmix mono + gain) menulis ke ring buffer
+//! SPSC; callback output mengambil dari ring buffer, melakukan resampling
+//! (termasuk kompensasi drift clock), menerapkan volume, lalu menulis ke
+//! perangkat output. Underrun diisi senyap.
 //!
 //! Aturan callback audio: tidak ada alokasi heap, blocking lock, file I/O,
-//! `println!`, atau emit event. Callback hanya menghitung statistik blok dengan
-//! variabel di stack lalu menyimpannya ke atomik.
+//! `println!`, atau emit event. Satu-satunya primitive sinkronisasi di callback
+//! output adalah `Mutex::try_lock` non-blocking untuk mengambil consumer ring
+//! buffer; thread kontrol hanya memegang lock tersebut setelah stream dihentikan
+//! dan thread pemilik stream selesai di-join.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
@@ -14,15 +19,29 @@ use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{ErrorKind, SampleFormat, StreamConfig};
+use ringbuf::traits::{Consumer, Observer, Producer, Split};
+use ringbuf::{HeapCons, HeapProd, HeapRb};
+use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, State};
 
 use super::meter::{MeterPayload, MeterProcessor, CLIP_THRESHOLD};
+use crate::dsp::gain::{
+    clamp_gain_db, clamp_volume_percent, db_to_linear, percent_to_linear, SmoothedGain,
+    DEFAULT_GAIN_DB, DEFAULT_MONITOR_VOLUME_PERCENT, SMOOTHING_TIME_MS,
+};
+use crate::dsp::resampler::MonitorResampler;
 
 /// Event level meter dari backend ke UI.
 pub const METER_EVENT: &str = "meter";
 
+/// Event status monitor (latensi antrean, underrun, error) dari backend ke UI.
+pub const MONITOR_STATUS_EVENT: &str = "monitor-status";
+
 /// Interval emit meter (±30 FPS).
 const METER_INTERVAL: Duration = Duration::from_millis(33);
+
+/// Interval emit status monitor.
+const MONITOR_STATUS_INTERVAL: Duration = Duration::from_millis(500);
 
 /// Bila tidak ada callback audio baru selama ini, meter dianggap hening.
 const STALE_TIMEOUT: Duration = Duration::from_millis(500);
@@ -32,6 +51,22 @@ const STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Interval polling sinyal berhenti di thread pemilik stream.
 const STOP_POLL: Duration = Duration::from_millis(100);
+
+/// Kapasitas ring buffer input→output dalam sampel input. Cukup untuk
+/// menyerap jitter callback; target keterisian diatur resampler.
+const RING_CAPACITY_SAMPLES: usize = 16_384;
+
+/// Ukuran blok kerja stack di callback output (tanpa alokasi heap).
+const OUTPUT_CHUNK_FRAMES: usize = 256;
+
+/// Bila antrean melebihi `target * faktor` (mis. callback output sempat
+/// tertunda atau drift di luar rentang kompensasi), sampel tertua dibuang agar
+/// latensi kembali ke target dan tidak menumpuk.
+const MAX_QUEUED_FACTOR: usize = 4;
+
+/// Pesan error bila stream output berhenti karena error perangkat.
+const MONITOR_FAILED_MESSAGE: &str =
+    "Stream output berhenti. Periksa perangkat keluaran atau izin audio.";
 
 /// Konversi sampel PCM ke `f32` ternormalisasi.
 pub trait SampleToF32: Copy {
@@ -56,6 +91,37 @@ impl SampleToF32 for u16 {
     }
 }
 
+/// Konversi `f32` ternormalisasi ke sampel PCM keluaran dengan clamping.
+pub trait F32ToSample: Copy {
+    fn from_f32(value: f32) -> Self;
+}
+
+impl F32ToSample for f32 {
+    fn from_f32(value: f32) -> Self {
+        if value.is_finite() {
+            value.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+}
+
+impl F32ToSample for i16 {
+    fn from_f32(value: f32) -> Self {
+        let finite = if value.is_finite() { value } else { 0.0 };
+        let scaled = (finite.clamp(-1.0, 1.0) * 32_768.0).round();
+        scaled.clamp(-32_768.0, 32_767.0) as i16
+    }
+}
+
+impl F32ToSample for u16 {
+    fn from_f32(value: f32) -> Self {
+        let finite = if value.is_finite() { value } else { 0.0 };
+        let scaled = (finite.clamp(-1.0, 1.0) * 32_768.0).round();
+        (scaled.clamp(-32_768.0, 32_767.0) + 32_768.0) as u16
+    }
+}
+
 /// Downmix satu frame interleaved menjadi mono dengan merata-ratakan kanal.
 ///
 /// Sampel non-finite (NaN/tak hingga) dianggap nol agar tidak merusak meter.
@@ -75,6 +141,11 @@ pub fn downmix_frame<T: SampleToF32>(frame: &[T]) -> f32 {
         })
         .sum();
     sum / frame.len() as f32
+}
+
+fn write_silence<T: F32ToSample>(data: &mut [T]) {
+    let silence = T::from_f32(0.0);
+    data.fill(silence);
 }
 
 /// Slot lock-free berisi statistik blok terakhir dari callback audio.
@@ -108,55 +179,391 @@ impl MeterSlot {
     }
 }
 
-/// Engine audio yang menyimpan satu stream input aktif.
+/// Statistik monitor yang ditulis callback dan dibaca thread status.
+#[derive(Debug, Default)]
+struct MonitorMetrics {
+    dropped_samples: AtomicU64,
+    underrun_frames: AtomicU64,
+    rendered_frames: AtomicU64,
+    latency_bits: AtomicU32,
+}
+
+impl MonitorMetrics {
+    fn reset(&self) {
+        self.dropped_samples.store(0, Ordering::Relaxed);
+        self.underrun_frames.store(0, Ordering::Relaxed);
+        self.rendered_frames.store(0, Ordering::Relaxed);
+        self.latency_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
+    }
+
+    fn add_dropped(&self, count: u64) {
+        if count > 0 {
+            self.dropped_samples.fetch_add(count, Ordering::Relaxed);
+        }
+    }
+
+    fn add_underrun(&self, count: u64) {
+        if count > 0 {
+            self.underrun_frames.fetch_add(count, Ordering::Relaxed);
+        }
+    }
+
+    fn add_rendered(&self, count: u64) {
+        if count > 0 {
+            self.rendered_frames.fetch_add(count, Ordering::Relaxed);
+        }
+    }
+
+    fn set_latency_ms(&self, latency_ms: f32) {
+        let value = if latency_ms.is_finite() && latency_ms >= 0.0 {
+            latency_ms
+        } else {
+            0.0
+        };
+        self.latency_bits.store(value.to_bits(), Ordering::Relaxed);
+    }
+
+    fn latency_ms(&self) -> f32 {
+        f32::from_bits(self.latency_bits.load(Ordering::Relaxed))
+    }
+
+    fn underrun_frames(&self) -> u64 {
+        self.underrun_frames.load(Ordering::Relaxed)
+    }
+
+    fn dropped_samples(&self) -> u64 {
+        self.dropped_samples.load(Ordering::Relaxed)
+    }
+}
+
+/// Parameter runtime yang dibaca callback audio lewat atomik.
+#[derive(Debug)]
+struct SharedParams {
+    gain_db_bits: AtomicU32,
+    muted: AtomicBool,
+    volume_percent_bits: AtomicU32,
+    /// True hanya saat stream output monitor benar-benar aktif.
+    gate: AtomicBool,
+}
+
+impl Default for SharedParams {
+    fn default() -> Self {
+        Self {
+            gain_db_bits: AtomicU32::new(DEFAULT_GAIN_DB.to_bits()),
+            muted: AtomicBool::new(false),
+            volume_percent_bits: AtomicU32::new(DEFAULT_MONITOR_VOLUME_PERCENT.to_bits()),
+            gate: AtomicBool::new(false),
+        }
+    }
+}
+
+impl SharedParams {
+    fn gain_db(&self) -> f32 {
+        f32::from_bits(self.gain_db_bits.load(Ordering::Relaxed))
+    }
+
+    fn gain_linear(&self) -> f32 {
+        db_to_linear(self.gain_db())
+    }
+
+    fn set_gain_db(&self, gain_db: f32) -> f32 {
+        let clamped = clamp_gain_db(gain_db);
+        self.gain_db_bits
+            .store(clamped.to_bits(), Ordering::Relaxed);
+        clamped
+    }
+
+    fn muted(&self) -> bool {
+        self.muted.load(Ordering::Relaxed)
+    }
+
+    fn set_muted(&self, muted: bool) {
+        self.muted.store(muted, Ordering::Relaxed);
+    }
+
+    fn volume_percent(&self) -> f32 {
+        f32::from_bits(self.volume_percent_bits.load(Ordering::Relaxed))
+    }
+
+    fn volume_linear(&self) -> f32 {
+        percent_to_linear(self.volume_percent())
+    }
+
+    fn set_volume_percent(&self, percent: f32) -> f32 {
+        let clamped = clamp_volume_percent(percent);
+        self.volume_percent_bits
+            .store(clamped.to_bits(), Ordering::Relaxed);
+        clamped
+    }
+}
+
+/// Data status monitor yang dikirim ke UI lewat event `monitor-status`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MonitorStatus {
+    pub active: bool,
+    /// Latensi antrean ring buffer + sampel yang ditahan resampler, dalam ms.
+    pub latency_ms: f32,
+    pub underrun_frames: u64,
+    pub dropped_samples: u64,
+    pub input_sample_rate: u32,
+    pub output_sample_rate: u32,
+    pub error: Option<String>,
+}
+
+/// Ringkasan state audio saat ini.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioState {
+    pub gain_db: f32,
+    pub muted: bool,
+    pub monitor_enabled: bool,
+    pub monitor_device_id: Option<String>,
+    pub monitor_volume_percent: f32,
+}
+
+/// Engine audio yang menyimpan stream input dan monitor aktif.
 #[derive(Default)]
 pub struct AudioEngine {
-    active: Mutex<Option<ActiveStream>>,
+    state: Mutex<EngineState>,
 }
 
 impl AudioEngine {
-    /// Menghentikan stream aktif (bila ada) tanpa memulai yang baru.
-    pub fn stop(&self) -> Result<(), String> {
-        let active = self
-            .active
+    fn lock_state(&self) -> Result<std::sync::MutexGuard<'_, EngineState>, String> {
+        self.state
             .lock()
-            .map_err(|_| "Status engine audio tidak dapat diakses.".to_string())?
-            .take();
-        if let Some(active) = active {
-            active.stop();
+            .map_err(|_| "Status engine audio tidak dapat diakses.".to_string())
+    }
+
+    /// Menghentikan stream monitor dan input (bila ada), tanpa mematikan niat
+    /// `monitor_enabled` agar monitor bisa dipulihkan saat input dimulai lagi.
+    pub fn stop(&self) -> Result<(), String> {
+        let mut state = self.lock_state()?;
+        state.stop_monitor_stream();
+        if let Some(mut input) = state.input.take() {
+            input.shutdown();
         }
         Ok(())
     }
 
     /// Menghentikan stream lama lalu memulai stream input untuk `device_id`.
-    /// Stream dan thread meter hanya dibuat setelah stream lama berhenti.
+    /// Bila monitor sedang diinginkan, stream output ikut dipulihkan.
     pub fn start(&self, device_id: &str, app: AppHandle) -> Result<(), String> {
-        let mut guard = self
-            .active
-            .lock()
-            .map_err(|_| "Status engine audio tidak dapat diakses.".to_string())?;
-        if let Some(active) = guard.take() {
-            active.stop();
+        let mut state = self.lock_state()?;
+        state.stop_monitor_stream();
+        if let Some(mut input) = state.input.take() {
+            input.shutdown();
         }
-        let active = spawn_input_stream(device_id, app)?;
-        *guard = Some(active);
+        let input = spawn_input_stream(device_id, Arc::clone(&state.params), app.clone())?;
+        state.input = Some(input);
+        if state.monitor_enabled {
+            if let Err(error) = state.start_monitor_stream(app) {
+                state.monitor_enabled = false;
+                return Err(error);
+            }
+        }
         Ok(())
+    }
+
+    /// Mengatur gain dalam dB (di-clamp ke -24..+24) dan mengembalikan nilai
+    /// yang benar-benar dipakai.
+    pub fn set_gain_db(&self, gain_db: f32) -> Result<f32, String> {
+        let state = self.lock_state()?;
+        Ok(state.params.set_gain_db(gain_db))
+    }
+
+    /// Mengatur mute; berlaku instan pada monitor (callback output memeriksa
+    /// atomik ini dan langsung menulis senyap).
+    pub fn set_muted(&self, muted: bool) -> Result<(), String> {
+        let state = self.lock_state()?;
+        state.params.set_muted(muted);
+        Ok(())
+    }
+
+    /// Mengatur volume monitor 0–100% dan mengembalikan nilai yang dipakai.
+    pub fn set_monitor_volume(&self, volume_percent: f32) -> Result<f32, String> {
+        let state = self.lock_state()?;
+        Ok(state.params.set_volume_percent(volume_percent))
+    }
+
+    /// Menyalakan/mematikan monitor. Menyalakan tanpa input yang aktif akan
+    /// menyimpan niat dan stream output dibuat saat input tersedia.
+    pub fn set_monitor_enabled(&self, enabled: bool, app: AppHandle) -> Result<(), String> {
+        let mut state = self.lock_state()?;
+        if enabled {
+            state.monitor_enabled = true;
+            if state.input.is_none() {
+                return Ok(());
+            }
+            if let Some(monitor) = state.monitor.as_ref() {
+                if monitor.is_running() {
+                    state.params.gate.store(true, Ordering::SeqCst);
+                    return Ok(());
+                }
+            }
+            if let Err(error) = state.start_monitor_stream(app) {
+                state.monitor_enabled = false;
+                return Err(error);
+            }
+            Ok(())
+        } else {
+            state.monitor_enabled = false;
+            state.stop_monitor_stream();
+            Ok(())
+        }
+    }
+
+    /// Memilih perangkat output monitor. Bila monitor sedang aktif, stream
+    /// output lama dihentikan dan stream baru dibuat.
+    pub fn set_monitor_device(&self, device_id: &str, app: AppHandle) -> Result<(), String> {
+        let mut state = self.lock_state()?;
+        let trimmed = device_id.trim();
+        let next = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        };
+        let unchanged = state.monitor_device_id == next;
+        state.monitor_device_id = next;
+        if !state.monitor_enabled || state.input.is_none() {
+            return Ok(());
+        }
+        if unchanged {
+            if let Some(monitor) = state.monitor.as_ref() {
+                if monitor.is_running() {
+                    return Ok(());
+                }
+            }
+        }
+        state.stop_monitor_stream();
+        if let Err(error) = state.start_monitor_stream(app) {
+            state.monitor_enabled = false;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Ringkasan state audio untuk sinkronisasi/debug.
+    pub fn audio_state(&self) -> Result<AudioState, String> {
+        let state = self.lock_state()?;
+        Ok(AudioState {
+            gain_db: state.params.gain_db(),
+            muted: state.params.muted(),
+            monitor_enabled: state.monitor_enabled,
+            monitor_device_id: state.monitor_device_id.clone(),
+            monitor_volume_percent: state.params.volume_percent(),
+        })
     }
 }
 
-/// Handle stream yang sedang berjalan beserta thread pemiliknya.
-struct ActiveStream {
+struct EngineState {
+    params: Arc<SharedParams>,
+    input: Option<ActiveInput>,
+    monitor: Option<ActiveMonitor>,
+    monitor_enabled: bool,
+    monitor_device_id: Option<String>,
+}
+
+impl Default for EngineState {
+    fn default() -> Self {
+        Self {
+            params: Arc::new(SharedParams::default()),
+            input: None,
+            monitor: None,
+            monitor_enabled: false,
+            monitor_device_id: None,
+        }
+    }
+}
+
+impl EngineState {
+    /// Menghentikan stream output monitor dan mengembalikan consumer ring
+    /// buffer ke stream input agar bisa dipakai lagi.
+    fn stop_monitor_stream(&mut self) {
+        self.params.gate.store(false, Ordering::SeqCst);
+        if let Some(mut monitor) = self.monitor.take() {
+            if let Some(consumer) = monitor.shutdown() {
+                self.return_consumer(consumer);
+            }
+        }
+    }
+
+    fn return_consumer(&self, consumer: HeapCons<f32>) {
+        if let Some(input) = self.input.as_ref() {
+            if let Ok(mut slot) = input.consumer_slot.lock() {
+                *slot = Some(consumer);
+            }
+        }
+    }
+
+    /// Membuat stream output monitor untuk perangkat yang dipilih (atau
+    /// default sistem) memakai consumer dari stream input aktif.
+    fn start_monitor_stream(&mut self, app: AppHandle) -> Result<(), String> {
+        self.stop_monitor_stream();
+        let Some(input) = self.input.as_ref() else {
+            return Err("Input belum aktif. Pilih mikrofon lalu coba lagi.".to_string());
+        };
+        let input_rate = input.sample_rate;
+        let metrics = Arc::clone(&input.metrics);
+        let input_slot = Arc::clone(&input.consumer_slot);
+        let consumer = {
+            let mut slot = input_slot
+                .lock()
+                .map_err(|_| "Buffer monitor tidak dapat diakses.".to_string())?;
+            slot.take()
+                .ok_or_else(|| "Buffer monitor sedang tidak tersedia.".to_string())?
+        };
+
+        // Consumer ditempatkan di slot yang sama dengan yang dipegang callback
+        // output. Bila pembukaan stream gagal, consumer masih di slot dan
+        // dikembalikan ke stream input.
+        let consumer_slot = Arc::new(Mutex::new(Some(consumer)));
+        if let Ok(mut slot) = consumer_slot.lock() {
+            if let Some(consumer) = slot.as_mut() {
+                consumer.clear();
+            }
+        }
+        metrics.reset();
+
+        let device_id = self.monitor_device_id.clone();
+        let spawned = spawn_monitor(
+            device_id.as_deref(),
+            input_rate,
+            Arc::clone(&consumer_slot),
+            Arc::clone(&self.params),
+            Arc::clone(&metrics),
+            app,
+        );
+        match spawned {
+            Ok(monitor) => {
+                self.monitor = Some(monitor);
+                self.params.gate.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+            Err(error) => {
+                if let Some(consumer) = consumer_slot.lock().ok().and_then(|mut slot| slot.take()) {
+                    if let Ok(mut slot) = input_slot.lock() {
+                        *slot = Some(consumer);
+                    }
+                }
+                Err(error)
+            }
+        }
+    }
+}
+
+/// Handle stream input yang sedang berjalan beserta thread pemiliknya.
+struct ActiveInput {
     running: Arc<AtomicBool>,
     stop_tx: mpsc::Sender<()>,
     stream_thread: Option<JoinHandle<()>>,
     meter_thread: Option<JoinHandle<()>>,
+    sample_rate: u32,
+    metrics: Arc<MonitorMetrics>,
+    consumer_slot: Arc<Mutex<Option<HeapCons<f32>>>>,
 }
 
-impl ActiveStream {
-    fn stop(mut self) {
-        self.shutdown();
-    }
-
+impl ActiveInput {
     fn shutdown(&mut self) {
         self.running.store(false, Ordering::SeqCst);
         // Abaikan error kirim: thread bisa saja sudah keluar karena error stream.
@@ -170,30 +577,88 @@ impl ActiveStream {
     }
 }
 
-impl Drop for ActiveStream {
+impl Drop for ActiveInput {
     fn drop(&mut self) {
         self.shutdown();
     }
 }
 
-/// Membuka stream di thread khusus. `cpal::Stream` tidak pernah berpindah
+/// Handle stream output monitor yang sedang berjalan.
+struct ActiveMonitor {
+    running: Arc<AtomicBool>,
+    failed: Arc<AtomicBool>,
+    stop_tx: mpsc::Sender<()>,
+    stream_thread: Option<JoinHandle<()>>,
+    status_thread: Option<JoinHandle<()>>,
+    consumer_slot: Arc<Mutex<Option<HeapCons<f32>>>>,
+}
+
+impl ActiveMonitor {
+    fn is_running(&self) -> bool {
+        self.running.load(Ordering::SeqCst) && !self.failed.load(Ordering::SeqCst)
+    }
+
+    /// Menghentikan thread stream dan status, lalu mengambil kembali consumer
+    /// ring buffer dari slot (aman karena callback sudah tidak berjalan).
+    fn shutdown(&mut self) -> Option<HeapCons<f32>> {
+        self.running.store(false, Ordering::SeqCst);
+        let _ = self.stop_tx.send(());
+        if let Some(handle) = self.stream_thread.take() {
+            let _ = handle.join();
+        }
+        if let Some(handle) = self.status_thread.take() {
+            let _ = handle.join();
+        }
+        self.consumer_slot
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take())
+    }
+}
+
+impl Drop for ActiveMonitor {
+    fn drop(&mut self) {
+        let _ = self.shutdown();
+    }
+}
+
+/// Membuka stream input di thread khusus. `cpal::Stream` tidak pernah berpindah
 /// thread: stream dibangun, dijalankan, dan di-drop di dalam thread yang sama.
-fn spawn_input_stream(device_id: &str, app: AppHandle) -> Result<ActiveStream, String> {
+fn spawn_input_stream(
+    device_id: &str,
+    params: Arc<SharedParams>,
+    app: AppHandle,
+) -> Result<ActiveInput, String> {
     let running = Arc::new(AtomicBool::new(true));
     let slot = Arc::new(MeterSlot::default());
+    let metrics = Arc::new(MonitorMetrics::default());
+    let consumer_slot = Arc::new(Mutex::new(None));
+    let (producer, consumer) = HeapRb::<f32>::new(RING_CAPACITY_SAMPLES).split();
+    if let Ok(mut guard) = consumer_slot.lock() {
+        *guard = Some(consumer);
+    }
     let (stop_tx, stop_rx) = mpsc::channel::<()>();
-    let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), String>>(1);
+    let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<u32, String>>(1);
 
     let thread_device_id = device_id.to_string();
     let thread_running = Arc::clone(&running);
     let thread_slot = Arc::clone(&slot);
+    let thread_params = Arc::clone(&params);
+    let thread_metrics = Arc::clone(&metrics);
     let stream_thread = thread::Builder::new()
         .name("audio-stream".to_string())
         .spawn(move || {
-            let opened = open_input_stream(&thread_device_id, &thread_running, &thread_slot);
+            let opened = open_input_stream(
+                &thread_device_id,
+                &thread_running,
+                &thread_slot,
+                producer,
+                &thread_params,
+                &thread_metrics,
+            );
             match opened {
-                Ok(stream) => {
-                    if ready_tx.send(Ok(())).is_err() {
+                Ok((stream, sample_rate)) => {
+                    if ready_tx.send(Ok(sample_rate)).is_err() {
                         // Perintah start sudah dibatalkan; lepaskan stream.
                         return;
                     }
@@ -209,8 +674,8 @@ fn spawn_input_stream(device_id: &str, app: AppHandle) -> Result<ActiveStream, S
         .map_err(|error| format!("Gagal memulai thread audio: {error}"))?;
 
     let startup = ready_rx.recv_timeout(STARTUP_TIMEOUT);
-    match startup {
-        Ok(Ok(())) => {}
+    let sample_rate = match startup {
+        Ok(Ok(sample_rate)) => sample_rate,
         Ok(Err(error)) => {
             let _ = stream_thread.join();
             return Err(error);
@@ -223,7 +688,7 @@ fn spawn_input_stream(device_id: &str, app: AppHandle) -> Result<ActiveStream, S
                 "Waktu habis saat membuka stream input. Perangkat mungkin sedang dipakai aplikasi lain.".to_string(),
             );
         }
-    }
+    };
 
     let meter_running = Arc::clone(&running);
     let meter_slot = Arc::clone(&slot);
@@ -240,11 +705,14 @@ fn spawn_input_stream(device_id: &str, app: AppHandle) -> Result<ActiveStream, S
         }
     };
 
-    Ok(ActiveStream {
+    Ok(ActiveInput {
         running,
         stop_tx,
         stream_thread: Some(stream_thread),
         meter_thread: Some(meter_thread),
+        sample_rate,
+        metrics,
+        consumer_slot,
     })
 }
 
@@ -261,7 +729,10 @@ fn open_input_stream(
     device_id: &str,
     running: &Arc<AtomicBool>,
     slot: &Arc<MeterSlot>,
-) -> Result<cpal::Stream, String> {
+    producer: HeapProd<f32>,
+    params: &Arc<SharedParams>,
+    metrics: &Arc<MonitorMetrics>,
+) -> Result<(cpal::Stream, u32), String> {
     let host = cpal::default_host();
     let id: cpal::DeviceId = device_id
         .parse()
@@ -275,12 +746,43 @@ fn open_input_stream(
         .map_err(|error| describe_stream_error(&error, "membaca konfigurasi input"))?;
     let sample_format = supported.sample_format();
     let config: StreamConfig = supported.into();
+    let sample_rate = config.sample_rate.max(1);
     let channels = usize::from(config.channels.max(1));
 
     let stream = match sample_format {
-        SampleFormat::F32 => build_stream::<f32>(&device, &config, channels, slot, running),
-        SampleFormat::I16 => build_stream::<i16>(&device, &config, channels, slot, running),
-        SampleFormat::U16 => build_stream::<u16>(&device, &config, channels, slot, running),
+        SampleFormat::F32 => build_input_stream::<f32>(
+            &device,
+            &config,
+            channels,
+            sample_rate,
+            slot,
+            running,
+            producer,
+            params,
+            metrics,
+        ),
+        SampleFormat::I16 => build_input_stream::<i16>(
+            &device,
+            &config,
+            channels,
+            sample_rate,
+            slot,
+            running,
+            producer,
+            params,
+            metrics,
+        ),
+        SampleFormat::U16 => build_input_stream::<u16>(
+            &device,
+            &config,
+            channels,
+            sample_rate,
+            slot,
+            running,
+            producer,
+            params,
+            metrics,
+        ),
         other => return Err(unsupported_sample_format(other)),
     }
     .map_err(|error| describe_stream_error(&error, "membuka stream input"))?;
@@ -288,21 +790,29 @@ fn open_input_stream(
     stream
         .play()
         .map_err(|error| describe_stream_error(&error, "memulai stream input"))?;
-    Ok(stream)
+    Ok((stream, sample_rate))
 }
 
-fn build_stream<T>(
+#[allow(clippy::too_many_arguments)]
+fn build_input_stream<T>(
     device: &cpal::Device,
     config: &StreamConfig,
     channels: usize,
+    sample_rate: u32,
     slot: &Arc<MeterSlot>,
     running: &Arc<AtomicBool>,
+    mut producer: HeapProd<f32>,
+    params: &Arc<SharedParams>,
+    metrics: &Arc<MonitorMetrics>,
 ) -> Result<cpal::Stream, cpal::Error>
 where
     T: cpal::SizedSample + SampleToF32,
 {
     let slot = Arc::clone(slot);
     let error_running = Arc::clone(running);
+    let params = Arc::clone(params);
+    let metrics = Arc::clone(metrics);
+    let mut gain = SmoothedGain::new(params.gain_linear(), sample_rate, SMOOTHING_TIME_MS);
 
     device.build_input_stream::<T, _, _>(
         *config,
@@ -311,6 +821,11 @@ where
             let mut sum_squares = 0.0f64;
             let mut frames = 0usize;
             let mut clipped = false;
+            let monitoring = params.gate.load(Ordering::Relaxed) && !params.muted();
+            if monitoring {
+                gain.set_target(params.gain_linear());
+            }
+            let mut dropped = 0u64;
 
             for frame in data.chunks_exact(channels) {
                 for sample in frame {
@@ -328,8 +843,17 @@ where
                 let mono = downmix_frame(frame);
                 sum_squares += f64::from(mono) * f64::from(mono);
                 frames += 1;
+                if monitoring {
+                    let processed = mono * gain.next_sample();
+                    if producer.try_push(processed).is_err() {
+                        dropped += 1;
+                    }
+                }
             }
 
+            if dropped > 0 {
+                metrics.add_dropped(dropped);
+            }
             let rms = if frames > 0 {
                 (sum_squares / frames as f64).sqrt() as f32
             } else {
@@ -348,8 +872,290 @@ where
     )
 }
 
-/// Mengirim event `meter` ±30 FPS selama stream aktif dan event hening terakhir
-/// saat berhenti.
+/// Membuka stream output monitor di thread khusus dan mengembalikan handle
+/// setelah stream berhasil berjalan.
+fn spawn_monitor(
+    device_id: Option<&str>,
+    input_rate: u32,
+    consumer_slot: Arc<Mutex<Option<HeapCons<f32>>>>,
+    params: Arc<SharedParams>,
+    metrics: Arc<MonitorMetrics>,
+    app: AppHandle,
+) -> Result<ActiveMonitor, String> {
+    let running = Arc::new(AtomicBool::new(true));
+    let failed = Arc::new(AtomicBool::new(false));
+    let (stop_tx, stop_rx) = mpsc::channel::<()>();
+    let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<u32, String>>(1);
+
+    let thread_device_id = device_id.map(str::to_string);
+    let thread_running = Arc::clone(&running);
+    let thread_failed = Arc::clone(&failed);
+    let thread_slot = Arc::clone(&consumer_slot);
+    let thread_params = Arc::clone(&params);
+    let thread_metrics = Arc::clone(&metrics);
+    let stream_thread = thread::Builder::new()
+        .name("monitor-output".to_string())
+        .spawn(move || {
+            let opened = open_output_stream(
+                thread_device_id.as_deref(),
+                input_rate,
+                &thread_running,
+                &thread_failed,
+                &thread_slot,
+                &thread_params,
+                &thread_metrics,
+            );
+            match opened {
+                Ok((stream, output_rate)) => {
+                    if ready_tx.send(Ok(output_rate)).is_err() {
+                        return;
+                    }
+                    wait_for_stop(&thread_running, &stop_rx);
+                    drop(stream);
+                    if thread_failed.load(Ordering::SeqCst) {
+                        thread_params.gate.store(false, Ordering::SeqCst);
+                    }
+                }
+                Err(error) => {
+                    thread_running.store(false, Ordering::SeqCst);
+                    let _ = ready_tx.send(Err(error));
+                }
+            }
+        })
+        .map_err(|error| format!("Gagal memulai thread monitor: {error}"))?;
+
+    let output_rate = match ready_rx.recv_timeout(STARTUP_TIMEOUT) {
+        Ok(Ok(output_rate)) => output_rate,
+        Ok(Err(error)) => {
+            let _ = stream_thread.join();
+            return Err(error);
+        }
+        Err(_) => {
+            running.store(false, Ordering::SeqCst);
+            let _ = stop_tx.send(());
+            let _ = stream_thread.join();
+            return Err(
+                "Waktu habis saat membuka stream output. Perangkat mungkin sedang dipakai aplikasi lain.".to_string(),
+            );
+        }
+    };
+
+    let status_running = Arc::clone(&running);
+    let status_failed = Arc::clone(&failed);
+    let status_metrics = Arc::clone(&metrics);
+    let status_app = app;
+    let status_thread = match thread::Builder::new()
+        .name("monitor-status".to_string())
+        .spawn(move || {
+            emit_monitor_status(
+                status_app,
+                status_metrics,
+                status_running,
+                status_failed,
+                input_rate,
+                output_rate,
+            )
+        }) {
+        Ok(handle) => handle,
+        Err(error) => {
+            running.store(false, Ordering::SeqCst);
+            let _ = stop_tx.send(());
+            let _ = stream_thread.join();
+            return Err(format!("Gagal memulai thread status monitor: {error}"));
+        }
+    };
+
+    Ok(ActiveMonitor {
+        running,
+        failed,
+        stop_tx,
+        stream_thread: Some(stream_thread),
+        status_thread: Some(status_thread),
+        consumer_slot,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn open_output_stream(
+    device_id: Option<&str>,
+    input_rate: u32,
+    running: &Arc<AtomicBool>,
+    failed: &Arc<AtomicBool>,
+    consumer_slot: &Arc<Mutex<Option<HeapCons<f32>>>>,
+    params: &Arc<SharedParams>,
+    metrics: &Arc<MonitorMetrics>,
+) -> Result<(cpal::Stream, u32), String> {
+    let host = cpal::default_host();
+    let device = match device_id.map(str::trim).filter(|id| !id.is_empty()) {
+        Some(raw) => {
+            let id: cpal::DeviceId = raw
+                .parse()
+                .map_err(|_| "ID perangkat output tidak valid.".to_string())?;
+            host.device_by_id(&id).ok_or_else(|| {
+                "Perangkat output tidak ditemukan atau sudah terputus.".to_string()
+            })?
+        }
+        None => host
+            .default_output_device()
+            .ok_or_else(|| "Tidak ada perangkat output default.".to_string())?,
+    };
+
+    let supported = device
+        .default_output_config()
+        .map_err(|error| describe_output_error(&error, "membaca konfigurasi output"))?;
+    let sample_format = supported.sample_format();
+    let config: StreamConfig = supported.into();
+    let output_rate = config.sample_rate.max(1);
+    let channels = usize::from(config.channels.max(1));
+
+    let stream = match sample_format {
+        SampleFormat::F32 => build_output_stream::<f32>(
+            &device,
+            &config,
+            channels,
+            output_rate,
+            input_rate,
+            running,
+            failed,
+            consumer_slot,
+            params,
+            metrics,
+        ),
+        SampleFormat::I16 => build_output_stream::<i16>(
+            &device,
+            &config,
+            channels,
+            output_rate,
+            input_rate,
+            running,
+            failed,
+            consumer_slot,
+            params,
+            metrics,
+        ),
+        SampleFormat::U16 => build_output_stream::<u16>(
+            &device,
+            &config,
+            channels,
+            output_rate,
+            input_rate,
+            running,
+            failed,
+            consumer_slot,
+            params,
+            metrics,
+        ),
+        other => return Err(unsupported_output_sample_format(other)),
+    }
+    .map_err(|error| describe_output_error(&error, "membuka stream output"))?;
+
+    stream
+        .play()
+        .map_err(|error| describe_output_error(&error, "memulai stream output"))?;
+    Ok((stream, output_rate))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_output_stream<T>(
+    device: &cpal::Device,
+    config: &StreamConfig,
+    channels: usize,
+    output_rate: u32,
+    input_rate: u32,
+    running: &Arc<AtomicBool>,
+    failed: &Arc<AtomicBool>,
+    consumer_slot: &Arc<Mutex<Option<HeapCons<f32>>>>,
+    params: &Arc<SharedParams>,
+    metrics: &Arc<MonitorMetrics>,
+) -> Result<cpal::Stream, cpal::Error>
+where
+    T: cpal::SizedSample + F32ToSample,
+{
+    let slot = Arc::clone(consumer_slot);
+    let params = Arc::clone(params);
+    let metrics = Arc::clone(metrics);
+    let error_running = Arc::clone(running);
+    let error_failed = Arc::clone(failed);
+    let mut resampler = MonitorResampler::new(input_rate, output_rate);
+    let mut volume = SmoothedGain::new(params.volume_linear(), output_rate, SMOOTHING_TIME_MS);
+
+    device.build_output_stream::<T, _, _>(
+        *config,
+        move |data: &mut [T], _info: &cpal::OutputCallbackInfo| {
+            let frames = data.len() / channels;
+            let Ok(mut guard) = slot.try_lock() else {
+                write_silence(data);
+                return;
+            };
+            let Some(consumer) = guard.as_mut() else {
+                write_silence(data);
+                return;
+            };
+
+            if params.muted() || !params.gate.load(Ordering::Relaxed) {
+                consumer.clear();
+                resampler.reset();
+                write_silence(data);
+                metrics.set_latency_ms(0.0);
+                return;
+            }
+
+            volume.set_target(percent_to_linear(params.volume_percent()));
+            let fill_before = consumer.occupied_len();
+            let high_water = resampler.target_fill().saturating_mul(MAX_QUEUED_FACTOR);
+            let fill_before = if fill_before > high_water {
+                let excess = fill_before - resampler.target_fill();
+                let skipped = consumer.skip(excess);
+                if skipped > 0 {
+                    metrics.add_dropped(skipped as u64);
+                    resampler.reset();
+                }
+                fill_before.saturating_sub(skipped)
+            } else {
+                fill_before
+            };
+            let queued_before = fill_before + resampler.held_samples();
+            resampler.update_step(fill_before);
+
+            let mut mono = [0.0f32; OUTPUT_CHUNK_FRAMES];
+            let mut underruns = 0u64;
+            let mut rendered = 0u64;
+            let mut frame_index = 0usize;
+            while frame_index < frames {
+                let chunk_len = (frames - frame_index).min(OUTPUT_CHUNK_FRAMES);
+                let report = resampler.process(consumer, &mut mono[..chunk_len]);
+                underruns += report.underrun_frames as u64;
+                for (offset, mono_sample) in mono[..chunk_len].iter().enumerate() {
+                    let value = mono_sample * volume.next_sample();
+                    let sample = T::from_f32(value);
+                    let base = (frame_index + offset) * channels;
+                    for channel in 0..channels {
+                        data[base + channel] = sample;
+                    }
+                }
+                rendered += chunk_len as u64;
+                frame_index += chunk_len;
+            }
+
+            metrics.add_underrun(underruns);
+            metrics.add_rendered(rendered);
+            let latency_ms = queued_before as f64 * 1000.0 / f64::from(input_rate.max(1));
+            metrics.set_latency_ms(latency_ms as f32);
+        },
+        move |error: cpal::Error| {
+            // Xrun hanya membuat underrun yang diisi senyap; error lain
+            // menghentikan stream dan dilaporkan lewat thread status.
+            if error.kind() != ErrorKind::Xrun {
+                error_failed.store(true, Ordering::SeqCst);
+                error_running.store(false, Ordering::SeqCst);
+            }
+        },
+        None,
+    )
+}
+
+/// Mengirim event `meter` ±30 FPS selama stream input aktif dan event hening
+/// terakhir saat berhenti.
 fn emit_meter(app: AppHandle, slot: Arc<MeterSlot>, running: Arc<AtomicBool>) {
     let mut processor = MeterProcessor::new();
     let mut last_seq = 0u64;
@@ -378,6 +1184,48 @@ fn emit_meter(app: AppHandle, slot: Arc<MeterSlot>, running: Arc<AtomicBool>) {
     let _ = app.emit(METER_EVENT, &MeterPayload::SILENT);
 }
 
+/// Mengirim status monitor setiap ±500 ms dan status akhir saat stream
+/// berhenti. Berjalan di thread non-audio.
+fn emit_monitor_status(
+    app: AppHandle,
+    metrics: Arc<MonitorMetrics>,
+    running: Arc<AtomicBool>,
+    failed: Arc<AtomicBool>,
+    input_rate: u32,
+    output_rate: u32,
+) {
+    let mut last_emit: Option<Instant> = None;
+    loop {
+        let is_failed = failed.load(Ordering::SeqCst);
+        let active = running.load(Ordering::SeqCst) && !is_failed;
+        let now = Instant::now();
+        let should_emit = !active
+            || last_emit.is_none_or(|last| now.duration_since(last) >= MONITOR_STATUS_INTERVAL);
+        if should_emit {
+            let payload = MonitorStatus {
+                active,
+                latency_ms: if active { metrics.latency_ms() } else { 0.0 },
+                underrun_frames: metrics.underrun_frames(),
+                dropped_samples: metrics.dropped_samples(),
+                input_sample_rate: input_rate,
+                output_sample_rate: output_rate,
+                error: if is_failed {
+                    Some(MONITOR_FAILED_MESSAGE.to_string())
+                } else {
+                    None
+                },
+            };
+            let _ = app.emit(MONITOR_STATUS_EVENT, &payload);
+            last_emit = Some(now);
+        }
+        if !active {
+            break;
+        }
+        // Poll pendek agar thread cepat selesai saat monitor dimatikan.
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+
 fn describe_stream_error(error: &cpal::Error, context: &str) -> String {
     match error.kind() {
         ErrorKind::PermissionDenied => "Izin akses mikrofon ditolak. Berikan izin mikrofon kepada OpenMic Studio di pengaturan privasi sistem, lalu coba lagi.".to_string(),
@@ -389,8 +1237,23 @@ fn describe_stream_error(error: &cpal::Error, context: &str) -> String {
     }
 }
 
+fn describe_output_error(error: &cpal::Error, context: &str) -> String {
+    match error.kind() {
+        ErrorKind::PermissionDenied => "Izin akses perangkat output ditolak. Berikan izin audio kepada OpenMic Studio di pengaturan privasi sistem, lalu coba lagi.".to_string(),
+        ErrorKind::DeviceNotAvailable => "Perangkat output tidak tersedia atau sudah terputus.".to_string(),
+        ErrorKind::DeviceBusy => "Perangkat output sedang dipakai aplikasi lain. Tutup aplikasi tersebut lalu coba lagi.".to_string(),
+        ErrorKind::HostUnavailable => "Layanan audio sistem tidak tersedia. Pastikan layanan audio berjalan, lalu coba lagi.".to_string(),
+        ErrorKind::UnsupportedConfig => format!("Konfigurasi output perangkat tidak didukung: {error}"),
+        _ => format!("Gagal {context}: {error}"),
+    }
+}
+
 fn unsupported_sample_format(format: SampleFormat) -> String {
     format!("Format sampel {format:?} tidak didukung. OpenMic Studio mendukung f32, i16, dan u16.")
+}
+
+fn unsupported_output_sample_format(format: SampleFormat) -> String {
+    format!("Format sampel output {format:?} tidak didukung. OpenMic Studio mendukung f32, i16, dan u16.")
 }
 
 /// Command Tauri: mulai menangkap input dari `device_id` dan kirim meter.
@@ -407,6 +1270,53 @@ pub async fn start_meter(
 #[tauri::command]
 pub async fn stop_meter(engine: State<'_, AudioEngine>) -> Result<(), String> {
     engine.stop()
+}
+
+/// Command Tauri: atur gain -24..+24 dB (dengan smoothing di callback input).
+#[tauri::command]
+pub async fn set_gain(engine: State<'_, AudioEngine>, gain_db: f32) -> Result<f32, String> {
+    engine.set_gain_db(gain_db)
+}
+
+/// Command Tauri: mute/unmute monitor dan rekaman.
+#[tauri::command]
+pub async fn set_mute(engine: State<'_, AudioEngine>, muted: bool) -> Result<(), String> {
+    engine.set_muted(muted)
+}
+
+/// Command Tauri: nyalakan/matikan monitoring.
+#[tauri::command]
+pub async fn set_monitor_enabled(
+    engine: State<'_, AudioEngine>,
+    app: AppHandle,
+    enabled: bool,
+) -> Result<(), String> {
+    engine.set_monitor_enabled(enabled, app)
+}
+
+/// Command Tauri: pilih perangkat output monitor.
+#[tauri::command]
+pub async fn set_monitor_device(
+    engine: State<'_, AudioEngine>,
+    app: AppHandle,
+    device_id: String,
+) -> Result<(), String> {
+    engine.set_monitor_device(&device_id, app)
+}
+
+/// Command Tauri: atur volume monitor 0–100%.
+#[tauri::command]
+pub async fn set_monitor_volume(
+    engine: State<'_, AudioEngine>,
+    volume_percent: f32,
+) -> Result<f32, String> {
+    engine.set_monitor_volume(volume_percent)
+}
+
+/// Command Tauri: baca ringkasan state audio.
+#[tauri::command]
+pub async fn get_audio_state(engine: State<'_, AudioEngine>) -> Result<AudioState, String> {
+    engine.audio_state()
 }
 
 #[cfg(test)]
@@ -432,6 +1342,21 @@ mod tests {
     fn keeps_f32_samples() {
         assert_eq!(0.25f32.to_f32(), 0.25);
         assert_eq!((-0.75f32).to_f32(), -0.75);
+    }
+
+    #[test]
+    fn converts_f32_to_output_formats_with_clamping() {
+        assert_eq!(f32::from_f32(0.25), 0.25);
+        assert_eq!(f32::from_f32(2.0), 1.0);
+        assert_eq!(f32::from_f32(-2.0), -1.0);
+        assert_eq!(f32::from_f32(f32::NAN), 0.0);
+        assert_eq!(i16::from_f32(0.0), 0);
+        assert_eq!(i16::from_f32(1.0), i16::MAX);
+        assert_eq!(i16::from_f32(-1.0), i16::MIN);
+        assert_eq!(i16::from_f32(2.0), i16::MAX);
+        assert_eq!(u16::from_f32(0.0), 32_768);
+        assert_eq!(u16::from_f32(1.0), u16::MAX);
+        assert_eq!(u16::from_f32(-1.0), 0);
     }
 
     #[test]
@@ -473,5 +1398,50 @@ mod tests {
         assert_eq!(value["rmsDb"], FLOOR_DB);
         assert_eq!(value["peakHoldDb"], FLOOR_DB);
         assert_eq!(value["clipping"], false);
+    }
+
+    #[test]
+    fn engine_defaults_match_monitor_contract() {
+        let engine = AudioEngine::default();
+        let state = engine.audio_state().expect("state audio");
+        assert_eq!(state.gain_db, 0.0);
+        assert!(!state.muted);
+        assert!(!state.monitor_enabled, "monitoring harus default mati");
+        assert_eq!(state.monitor_device_id, None);
+        assert_eq!(state.monitor_volume_percent, 80.0);
+    }
+
+    #[test]
+    fn engine_clamps_gain_volume_and_toggles_mute() {
+        let engine = AudioEngine::default();
+        assert_eq!(engine.set_gain_db(99.0).expect("gain"), 24.0);
+        assert_eq!(engine.set_gain_db(-99.0).expect("gain"), -24.0);
+        assert_eq!(engine.set_gain_db(f32::NAN).expect("gain"), 0.0);
+        assert_eq!(engine.set_monitor_volume(150.0).expect("volume"), 100.0);
+        assert_eq!(engine.set_monitor_volume(-1.0).expect("volume"), 0.0);
+        engine.set_muted(true).expect("mute");
+        let state = engine.audio_state().expect("state audio");
+        assert!(state.muted);
+    }
+
+    #[test]
+    fn monitor_status_serializes_as_camel_case() {
+        let status = MonitorStatus {
+            active: true,
+            latency_ms: 20.5,
+            underrun_frames: 4,
+            dropped_samples: 2,
+            input_sample_rate: 48_000,
+            output_sample_rate: 44_100,
+            error: None,
+        };
+        let value = serde_json::to_value(&status).expect("serialisasi status");
+        assert_eq!(value["active"], true);
+        assert_eq!(value["latencyMs"], 20.5);
+        assert_eq!(value["underrunFrames"], 4);
+        assert_eq!(value["droppedSamples"], 2);
+        assert_eq!(value["inputSampleRate"], 48_000);
+        assert_eq!(value["outputSampleRate"], 44_100);
+        assert!(value.get("latency_ms").is_none());
     }
 }

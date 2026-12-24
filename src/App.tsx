@@ -3,13 +3,24 @@ import { TriangleAlert } from "lucide-react";
 import { Sidebar } from "./components/Sidebar";
 import { StatusBar } from "./components/StatusBar";
 import { TopBar } from "./components/TopBar";
-import { MOCK_INPUT_DEVICES, MUTE_HOTKEY } from "./data/mock";
+import {
+  CONTROL_DEFAULTS,
+  MOCK_INPUT_DEVICES,
+  MOCK_OUTPUT_DEVICES,
+  MUTE_HOTKEY,
+} from "./data/mock";
 import { pickSampleRate } from "./lib/audio";
 import {
   isTauriRuntime,
   listDevices,
   onDevicesChanged,
   onMeter,
+  onMonitorStatus,
+  setGain,
+  setMonitorDevice,
+  setMonitorEnabled,
+  setMonitorVolume,
+  setMute,
   startMeter,
   stopMeter,
 } from "./lib/tauri";
@@ -23,6 +34,7 @@ import type {
   AudioDeviceInfo,
   DeviceLists,
   MeterPayload,
+  MonitorStatus,
   TabId,
 } from "./types";
 
@@ -43,7 +55,9 @@ function toErrorMessage(error: unknown): string {
 function App() {
   const [activeTab, setActiveTab] = useState<TabId>("control");
   const [devices, setDevices] = useState<AudioDeviceInfo[]>([]);
+  const [outputs, setOutputs] = useState<AudioDeviceInfo[]>([]);
   const [selectedDeviceId, setSelectedDeviceId] = useState("");
+  const [selectedOutputId, setSelectedOutputId] = useState("");
   const [lastKnownDevice, setLastKnownDevice] =
     useState<AudioDeviceInfo | null>(null);
   const [deviceError, setDeviceError] = useState<string | null>(null);
@@ -51,7 +65,16 @@ function App() {
   const [devicesLoading, setDevicesLoading] = useState(true);
   const [muted, setMuted] = useState(false);
   const [meter, setMeter] = useState<MeterPayload | null>(null);
+  const [gainDb, setGainDb] = useState(CONTROL_DEFAULTS.gainDb);
+  const [monitorEnabled, setMonitorEnabledState] = useState(false);
+  const [monitorVolume, setMonitorVolumeState] = useState(
+    CONTROL_DEFAULTS.monitorVolumePercent,
+  );
+  const [monitorStatus, setMonitorStatus] = useState<MonitorStatus | null>(
+    null,
+  );
   const meterQueue = useRef<Promise<void>>(Promise.resolve());
+  const monitorQueue = useRef<Promise<void>>(Promise.resolve());
 
   // Operasi start/stop meter dijalankan berurutan agar start device baru tidak
   // mendahului stop device lama.
@@ -59,19 +82,32 @@ function App() {
     meterQueue.current = meterQueue.current.then(operation).catch(() => {});
   }, []);
 
+  // Perintah monitor (enable/output) dijalankan berurutan agar perubahan
+  // cepat tidak membuat backend memakai perangkat yang salah.
+  const enqueueMonitorOp = useCallback((operation: () => Promise<void>) => {
+    monitorQueue.current = monitorQueue.current.then(operation).catch(() => {});
+  }, []);
+
   const applyDeviceLists = useCallback((lists: DeviceLists) => {
     setDevices(lists.inputs);
+    setOutputs(lists.outputs);
     setDeviceError(null);
     // Pilihan yang sedang terputus dipertahankan agar bisa tersambung lagi
     // saat perangkat dengan ID yang sama muncul kembali.
     setSelectedDeviceId((previous) =>
       previous === "" ? selectInitialDevice(lists.inputs) : previous,
     );
+    setSelectedOutputId((previous) =>
+      previous === "" ? selectInitialDevice(lists.outputs) : previous,
+    );
   }, []);
 
   useEffect(() => {
     if (!isTauriRuntime()) {
-      applyDeviceLists({ inputs: MOCK_INPUT_DEVICES, outputs: [] });
+      applyDeviceLists({
+        inputs: MOCK_INPUT_DEVICES,
+        outputs: MOCK_OUTPUT_DEVICES,
+      });
       setDevicesLoading(false);
       return;
     }
@@ -168,6 +204,143 @@ function App() {
     };
   }, []);
 
+  useEffect(() => {
+    if (!isTauriRuntime()) {
+      return;
+    }
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+
+    onMonitorStatus((payload) => {
+      if (disposed) {
+        return;
+      }
+      if (payload.error) {
+        setMeterError(payload.error);
+        setMonitorEnabledState(false);
+        setMonitorStatus(null);
+      } else if (payload.active) {
+        setMonitorStatus(payload);
+      }
+    })
+      .then((stop) => {
+        if (disposed) {
+          stop();
+        } else {
+          unlisten = stop;
+        }
+      })
+      .catch((error) => {
+        if (!disposed) {
+          setMeterError(toErrorMessage(error));
+        }
+      });
+
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, []);
+
+  // Sinkronkan parameter atomik ke backend. Nilai yang dikembalikan backend
+  // (hasil clamp) dipakai agar UI dan engine tetap sama.
+  useEffect(() => {
+    if (!isTauriRuntime()) {
+      return;
+    }
+    let cancelled = false;
+    setGain(gainDb)
+      .then((applied) => {
+        if (!cancelled && Number.isFinite(applied) && applied !== gainDb) {
+          setGainDb(applied);
+        }
+      })
+      .catch((error) => {
+        if (!cancelled) {
+          setMeterError(toErrorMessage(error));
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [gainDb]);
+
+  useEffect(() => {
+    if (!isTauriRuntime()) {
+      return;
+    }
+    setMute(muted).catch((error) => {
+      setMeterError(toErrorMessage(error));
+    });
+  }, [muted]);
+
+  useEffect(() => {
+    if (!isTauriRuntime()) {
+      return;
+    }
+    let cancelled = false;
+    setMonitorVolume(monitorVolume)
+      .then((applied) => {
+        if (
+          !cancelled &&
+          Number.isFinite(applied) &&
+          applied !== monitorVolume
+        ) {
+          setMonitorVolumeState(applied);
+        }
+      })
+      .catch((error) => {
+        if (!cancelled) {
+          setMeterError(toErrorMessage(error));
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [monitorVolume]);
+
+  useEffect(() => {
+    if (!isTauriRuntime() || selectedOutputId === "") {
+      return;
+    }
+    let cancelled = false;
+    enqueueMonitorOp(async () => {
+      try {
+        await setMonitorDevice(selectedOutputId);
+      } catch (error) {
+        if (!cancelled) {
+          setMeterError(toErrorMessage(error));
+          setMonitorEnabledState(false);
+          setMonitorStatus(null);
+        }
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedOutputId, enqueueMonitorOp]);
+
+  useEffect(() => {
+    if (!isTauriRuntime()) {
+      return;
+    }
+    let cancelled = false;
+    enqueueMonitorOp(async () => {
+      try {
+        await setMonitorEnabled(monitorEnabled);
+      } catch (error) {
+        if (!cancelled) {
+          setMeterError(toErrorMessage(error));
+          setMonitorEnabledState(false);
+          setMonitorStatus(null);
+        }
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [monitorEnabled, enqueueMonitorOp]);
+
   const selectedDevice = devices.find(
     (device) => device.id === selectedDeviceId,
   );
@@ -187,6 +360,7 @@ function App() {
     if (!connected || selectedDeviceId === "") {
       setMeter(null);
       setMeterError(null);
+      setMonitorStatus(null);
       enqueueMeterOp(() => stopMeter());
       return;
     }
@@ -194,12 +368,16 @@ function App() {
     let cancelled = false;
     setMeter(null);
     setMeterError(null);
+    setMonitorStatus(null);
     enqueueMeterOp(async () => {
       try {
         await startMeter(selectedDeviceId);
       } catch (error) {
         if (!cancelled) {
           setMeterError(toErrorMessage(error));
+          // Backend mematikan niat monitor bila pemulihannya gagal.
+          setMonitorEnabledState(false);
+          setMonitorStatus(null);
         }
       }
     });
@@ -222,7 +400,10 @@ function App() {
           : "empty";
   const handleRefresh = useCallback(() => {
     if (!isTauriRuntime()) {
-      applyDeviceLists({ inputs: MOCK_INPUT_DEVICES, outputs: [] });
+      applyDeviceLists({
+        inputs: MOCK_INPUT_DEVICES,
+        outputs: MOCK_OUTPUT_DEVICES,
+      });
       return;
     }
     setDevicesLoading(true);
@@ -231,6 +412,19 @@ function App() {
       .catch((error) => setDeviceError(toErrorMessage(error)))
       .finally(() => setDevicesLoading(false));
   }, [applyDeviceLists]);
+
+  const handleMonitorEnabledChange = useCallback((enabled: boolean) => {
+    setMeterError(null);
+    if (!enabled) {
+      setMonitorStatus(null);
+    }
+    setMonitorEnabledState(enabled);
+  }, []);
+
+  const handleMonitorOutputChange = useCallback((deviceId: string) => {
+    setMonitorStatus(null);
+    setSelectedOutputId(deviceId);
+  }, []);
 
   return (
     <div className="flex h-screen flex-col overflow-hidden bg-canvas text-slate-100">
@@ -277,6 +471,16 @@ function App() {
                 muted={muted}
                 meter={meter}
                 onMutedChange={setMuted}
+                gainDb={gainDb}
+                onGainChange={setGainDb}
+                outputs={outputs}
+                monitorEnabled={monitorEnabled}
+                onMonitorEnabledChange={handleMonitorEnabledChange}
+                monitorOutputId={selectedOutputId}
+                onMonitorOutputChange={handleMonitorOutputChange}
+                monitorVolume={monitorVolume}
+                onMonitorVolumeChange={setMonitorVolumeState}
+                monitorStatus={monitorStatus}
               />
             </div>
             <div hidden={activeTab !== "equalizer"}>

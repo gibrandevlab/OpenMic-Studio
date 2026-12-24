@@ -32,6 +32,27 @@ export interface MeterPayload {
   clipping: boolean;
 }
 
+/** Status monitor dari backend (event `monitor-status`). */
+export interface MonitorStatus {
+  active: boolean;
+  /** Latensi antrean ring buffer + sampel resampler, dalam milidetik. */
+  latencyMs: number;
+  underrunFrames: number;
+  droppedSamples: number;
+  inputSampleRate: number;
+  outputSampleRate: number;
+  error: string | null;
+}
+
+/** Ringkasan state audio di backend. */
+export interface AudioState {
+  gainDb: number;
+  muted: boolean;
+  monitorEnabled: boolean;
+  monitorDeviceId: string | null;
+  monitorVolumePercent: number;
+}
+
 export interface NavItem {
   id: TabId;
   label: string;

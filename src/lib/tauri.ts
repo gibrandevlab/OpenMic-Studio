@@ -1,12 +1,20 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import type { DeviceLists, MeterPayload } from "../types";
+import type {
+  AudioState,
+  DeviceLists,
+  MeterPayload,
+  MonitorStatus,
+} from "../types";
 
 /** Event dari backend saat daftar perangkat audio berubah. */
 export const DEVICES_CHANGED_EVENT = "devices-changed";
 
 /** Event level meter dari backend (±30 FPS). */
 export const METER_EVENT = "meter";
+
+/** Event status monitor dari backend. */
+export const MONITOR_STATUS_EVENT = "monitor-status";
 
 /** True bila kode berjalan di dalam WebView Tauri, bukan browser biasa. */
 export function isTauriRuntime(): boolean {
@@ -39,6 +47,44 @@ export function onMeter(
   handler: (payload: MeterPayload) => void,
 ): Promise<UnlistenFn> {
   return listen<MeterPayload>(METER_EVENT, (event) => {
+    handler(event.payload);
+  });
+}
+
+/** Atur gain -24..+24 dB; mengembalikan nilai yang dipakai backend. */
+export function setGain(gainDb: number): Promise<number> {
+  return invoke<number>("set_gain", { gainDb });
+}
+
+/** Mute/unmute monitor dan rekaman. */
+export function setMute(muted: boolean): Promise<void> {
+  return invoke<void>("set_mute", { muted });
+}
+
+/** Nyalakan/matikan monitoring. */
+export function setMonitorEnabled(enabled: boolean): Promise<void> {
+  return invoke<void>("set_monitor_enabled", { enabled });
+}
+
+/** Pilih perangkat output monitor. */
+export function setMonitorDevice(deviceId: string): Promise<void> {
+  return invoke<void>("set_monitor_device", { deviceId });
+}
+
+/** Atur volume monitor 0–100%; mengembalikan nilai yang dipakai backend. */
+export function setMonitorVolume(volumePercent: number): Promise<number> {
+  return invoke<number>("set_monitor_volume", { volumePercent });
+}
+
+/** Baca ringkasan state audio di backend. */
+export function getAudioState(): Promise<AudioState> {
+  return invoke<AudioState>("get_audio_state");
+}
+
+export function onMonitorStatus(
+  handler: (payload: MonitorStatus) => void,
+): Promise<UnlistenFn> {
+  return listen<MonitorStatus>(MONITOR_STATUS_EVENT, (event) => {
     handler(event.payload);
   });
 }

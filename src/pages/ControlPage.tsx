@@ -1,23 +1,25 @@
-import { useState } from "react";
 import {
   AudioLines,
   Gauge,
+  Headphones,
   Mic,
   MicOff,
   SlidersHorizontal,
+  TriangleAlert,
   Volume2,
 } from "lucide-react";
 import { PageHeader } from "../components/PageHeader";
 import { Card } from "../components/ui/Card";
+import { Select } from "../components/ui/Select";
 import { Slider } from "../components/ui/Slider";
 import { Toggle } from "../components/ui/Toggle";
-import {
-  AUDIO_CHAIN,
-  CONTROL_DEFAULTS,
-  MUTE_HOTKEY,
-} from "../data/mock";
-import { pickSampleRate } from "../lib/audio";
-import type { AudioDeviceInfo, MeterPayload } from "../types";
+import { AUDIO_CHAIN, MUTE_HOTKEY } from "../data/mock";
+import { looksLikeHeadphones, pickSampleRate } from "../lib/audio";
+import type {
+  AudioDeviceInfo,
+  MeterPayload,
+  MonitorStatus,
+} from "../types";
 
 interface ControlPageProps {
   device: AudioDeviceInfo | undefined;
@@ -25,6 +27,16 @@ interface ControlPageProps {
   muted: boolean;
   meter: MeterPayload | null;
   onMutedChange: (muted: boolean) => void;
+  gainDb: number;
+  onGainChange: (gainDb: number) => void;
+  outputs: AudioDeviceInfo[];
+  monitorEnabled: boolean;
+  onMonitorEnabledChange: (enabled: boolean) => void;
+  monitorOutputId: string;
+  onMonitorOutputChange: (deviceId: string) => void;
+  monitorVolume: number;
+  onMonitorVolumeChange: (volume: number) => void;
+  monitorStatus: MonitorStatus | null;
 }
 
 const MIN_DB = -60;
@@ -92,10 +104,61 @@ export function ControlPage({
   muted,
   meter,
   onMutedChange,
+  gainDb,
+  onGainChange,
+  outputs,
+  monitorEnabled,
+  onMonitorEnabledChange,
+  monitorOutputId,
+  onMonitorOutputChange,
+  monitorVolume,
+  onMonitorVolumeChange,
+  monitorStatus,
 }: ControlPageProps) {
-  const [gainDb, setGainDb] = useState(CONTROL_DEFAULTS.gainDb);
-  const [monitorDb, setMonitorDb] = useState(CONTROL_DEFAULTS.monitorDb);
   const clipping = meter?.clipping ?? false;
+
+  const selectedOutput = outputs.find(
+    (output) => output.id === monitorOutputId,
+  );
+  const outputDisconnected =
+    monitorOutputId !== "" && selectedOutput === undefined;
+  const usingHeadphones = looksLikeHeadphones(selectedOutput?.name);
+  const monitorToggleDisabled =
+    outputs.length === 0 ||
+    (!monitorEnabled && (!connected || outputDisconnected));
+
+  const outputOptions = outputs.map((output) => ({
+    value: output.id,
+    label: output.isDefault ? `${output.name} (default)` : output.name,
+  }));
+  if (outputDisconnected) {
+    outputOptions.unshift({
+      value: monitorOutputId,
+      label: "Output terpilih (terputus)",
+    });
+  }
+  if (outputOptions.length === 0) {
+    outputOptions.push({ value: "", label: "Tidak ada perangkat output" });
+  }
+
+  let monitorStateText: string | null = null;
+  if (monitorEnabled) {
+    if (monitorStatus?.active) {
+      const rateInfo =
+        monitorStatus.inputSampleRate !== monitorStatus.outputSampleRate
+          ? ` · ${formatRate(monitorStatus.inputSampleRate)} → ${formatRate(monitorStatus.outputSampleRate)}`
+          : "";
+      const dropInfo =
+        monitorStatus.droppedSamples > 0
+          ? ` · drop ${monitorStatus.droppedSamples}`
+          : "";
+      monitorStateText = `Latensi antrean ${monitorStatus.latencyMs.toFixed(1)} ms${rateInfo} · underrun ${monitorStatus.underrunFrames}${dropInfo}`;
+    } else if (connected) {
+      monitorStateText = "Menyiapkan stream monitor…";
+    } else {
+      monitorStateText = "Menunggu mikrofon tersambung kembali.";
+    }
+  }
 
   return (
     <div>
@@ -152,29 +215,89 @@ export function ControlPage({
           <Slider
             label="Input gain"
             value={gainDb}
-            min={0}
-            max={60}
+            min={-24}
+            max={24}
             step={1}
             unit="dB"
-            description="Menguatkan sinyal mentah sebelum diproses."
-            onChange={setGainDb}
+            description="Menguatkan sinyal mentah sebelum diproses, dengan smoothing agar tanpa klik."
+            onChange={onGainChange}
           />
+
+          <div className="mt-2 border-t border-white/10 pt-2">
+            <Toggle
+              label="Monitoring"
+              description="Dengar mikrofon lewat output. Default mati."
+              checked={monitorEnabled}
+              onChange={onMonitorEnabledChange}
+              disabled={monitorToggleDisabled}
+            />
+          </div>
+
+          <div className="mt-2">
+            <Select
+              label="Output monitor"
+              value={monitorOutputId}
+              options={outputOptions}
+              onChange={onMonitorOutputChange}
+              disabled={outputs.length === 0}
+              hint={
+                outputDisconnected
+                  ? "Output yang dipilih sudah terputus. Pilih perangkat lain."
+                  : undefined
+              }
+            />
+          </div>
+
           <Slider
             label="Monitor volume"
-            value={monitorDb}
-            min={-60}
-            max={0}
+            value={monitorVolume}
+            min={0}
+            max={100}
             step={1}
-            unit="dB"
-            description="Volume keluaran ke headphone atau speaker."
-            onChange={setMonitorDb}
+            unit="%"
+            description="Volume keluaran monitor (0–100%), dihaluskan agar tidak klik."
+            onChange={onMonitorVolumeChange}
           />
+
+          {monitorEnabled && !usingHeadphones ? (
+            <div
+              role="alert"
+              className="mt-2 flex items-start gap-2 rounded-lg border border-amber-400/20 bg-amber-400/10 px-3 py-2 text-xs leading-5 text-amber-200"
+            >
+              <TriangleAlert
+                size={14}
+                aria-hidden="true"
+                className="mt-0.5 shrink-0"
+              />
+              <span>
+                {outputDisconnected
+                  ? "Perangkat output terpilih terputus. Pilih output lain atau matikan monitoring."
+                  : "Peringatan feedback: output ini terdeteksi bukan headphone. Gunakan headphone atau matikan monitoring untuk menghindari suara melengking."}
+              </span>
+            </div>
+          ) : null}
+
+          {monitorEnabled && usingHeadphones ? (
+            <p className="mt-2 inline-flex items-center gap-1.5 text-xs text-emerald-300">
+              <Headphones size={13} aria-hidden="true" />
+              Headphone terdeteksi
+            </p>
+          ) : null}
+
+          {monitorStateText ? (
+            <p
+              role="status"
+              className="mt-2 text-xs leading-5 tabular-nums text-slate-400"
+            >
+              {monitorStateText}
+            </p>
+          ) : null}
         </Card>
 
         <Card title="Mute" icon={<MicOff size={16} />}>
           <Toggle
             label="Mute mikrofon"
-            description={`Membungkam monitor dan rekaman. Pintasan ${MUTE_HOTKEY.label}.`}
+            description={`Membungkam monitor dan rekaman secara instan. Pintasan ${MUTE_HOTKEY.label}.`}
             checked={muted}
             onChange={onMutedChange}
           />

@@ -50,6 +50,23 @@ export const MOCK_INPUT_DEVICES: AudioDeviceInfo[] = [
   },
 ];
 
+export const MOCK_OUTPUT_DEVICES: AudioDeviceInfo[] = [
+  {
+    id: "out-speakers",
+    name: "Speakers (Realtek Audio)",
+    isDefault: true,
+    sampleRates: [48000, 44100],
+    channels: 2,
+  },
+  {
+    id: "out-headphones",
+    name: "Headphones (USB Audio)",
+    isDefault: false,
+    sampleRates: [48000],
+    channels: 2,
+  },
+];
+
 export const AUDIO_CHAIN = [
   "Gain",
   "HPF",
@@ -61,8 +78,8 @@ export const AUDIO_CHAIN = [
 ];
 
 export const CONTROL_DEFAULTS = {
-  gainDb: 24,
-  monitorDb: -6,
+  gainDb: 0,
+  monitorVolumePercent: 80,
 };
 
 export const EQ_BANDS: EqBand[] = [
