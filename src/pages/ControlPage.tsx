@@ -17,10 +17,12 @@ import {
   MOCK_LEVEL_DB,
   MUTE_HOTKEY,
 } from "../data/mock";
-import type { MicDevice } from "../types";
+import { pickSampleRate } from "../lib/audio";
+import type { AudioDeviceInfo } from "../types";
 
 interface ControlPageProps {
-  device: MicDevice | undefined;
+  device: AudioDeviceInfo | undefined;
+  connected: boolean;
   muted: boolean;
   onMutedChange: (muted: boolean) => void;
 }
@@ -78,6 +80,7 @@ function LevelRow({
 
 export function ControlPage({
   device,
+  connected,
   muted,
   onMutedChange,
 }: ControlPageProps) {
@@ -100,12 +103,14 @@ export function ControlPage({
               <p className="text-sm font-medium text-slate-100">
                 {device.name}
               </p>
-              <p className="mt-0.5 text-xs text-slate-400">{device.detail}</p>
+              <p className="mt-0.5 text-xs text-slate-400">
+                {device.isDefault ? "Perangkat default sistem" : "Perangkat input"}
+              </p>
               <dl className="mt-3 space-y-1.5 text-xs">
                 <div className="flex items-center justify-between gap-3">
                   <dt className="text-slate-400">Sample rate</dt>
                   <dd className="tabular-nums text-slate-200">
-                    {formatRate(device.sampleRate)}
+                    {formatRate(pickSampleRate(device.sampleRates))}
                   </dd>
                 </div>
                 <div className="flex items-center justify-between gap-3">
@@ -118,17 +123,19 @@ export function ControlPage({
                   <dt className="text-slate-400">Status</dt>
                   <dd
                     className={
-                      device.available ? "text-emerald-300" : "text-slate-400"
+                      connected ? "text-emerald-300" : "text-amber-300"
                     }
                   >
-                    {device.available ? "Tersedia" : "Offline"}
+                    {connected ? "Tersedia" : "Disconnected"}
                   </dd>
                 </div>
               </dl>
             </>
           ) : (
             <p className="text-sm text-slate-400">
-              Tidak ada mikrofon terdeteksi.
+              {connected
+                ? "Tidak ada mikrofon terdeteksi."
+                : "Mikrofon terputus. Perangkat akan tersambung lagi saat muncul kembali."}
             </p>
           )}
         </Card>

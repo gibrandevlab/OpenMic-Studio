@@ -11,13 +11,17 @@ export interface SelectOption {
   label: string;
 }
 
-export interface MicDevice {
+export interface AudioDeviceInfo {
   id: string;
   name: string;
-  detail: string;
-  sampleRate: number;
+  isDefault: boolean;
+  sampleRates: number[];
   channels: number;
-  available: boolean;
+}
+
+export interface DeviceLists {
+  inputs: AudioDeviceInfo[];
+  outputs: AudioDeviceInfo[];
 }
 
 export interface NavItem {

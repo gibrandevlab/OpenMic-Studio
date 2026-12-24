@@ -1,8 +1,8 @@
 import type {
+  AudioDeviceInfo,
   EqBand,
   EqPreset,
   Hotkey,
-  MicDevice,
   NavItem,
   Recording,
   SelectOption,
@@ -26,34 +26,29 @@ export const NAV_ITEMS: NavItem[] = [
   { id: "settings", label: "Settings" },
 ];
 
-export const MOCK_DEVICES: MicDevice[] = [
+export const MOCK_INPUT_DEVICES: AudioDeviceInfo[] = [
   {
     id: "mic-usb",
     name: "USB Studio Mic",
-    detail: "Perangkat default sistem",
-    sampleRate: 48000,
+    isDefault: true,
+    sampleRates: [48000, 44100],
     channels: 2,
-    available: true,
   },
   {
     id: "mic-headset",
     name: "Headset Analog",
-    detail: "Jack 3.5 mm",
-    sampleRate: 44100,
+    isDefault: false,
+    sampleRates: [44100, 48000],
     channels: 1,
-    available: true,
   },
   {
     id: "mic-virtual",
     name: "Virtual Cable Input",
-    detail: "Perangkat virtual",
-    sampleRate: 48000,
+    isDefault: false,
+    sampleRates: [48000],
     channels: 2,
-    available: false,
   },
 ];
-
-export const DEFAULT_DEVICE_ID = "mic-usb";
 
 export const MOCK_LEVEL_DB = {
   raw: -12.4,

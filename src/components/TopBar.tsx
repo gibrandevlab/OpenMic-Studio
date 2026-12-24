@@ -1,11 +1,15 @@
 import { Mic, RefreshCw, Settings } from "lucide-react";
 import { Select } from "./ui/Select";
 import { APP_NAME } from "../data/mock";
-import type { MicDevice, TabId } from "../types";
+import type { AudioDeviceInfo, TabId } from "../types";
+
+export type DeviceStatus = "loading" | "connected" | "disconnected" | "empty";
 
 interface TopBarProps {
-  devices: MicDevice[];
+  devices: AudioDeviceInfo[];
   selectedDeviceId: string;
+  selectedDeviceName?: string;
+  deviceStatus: DeviceStatus;
   onDeviceChange: (id: string) => void;
   onRefresh: () => void;
   onOpenSettings: () => void;
@@ -15,6 +19,8 @@ interface TopBarProps {
 export function TopBar({
   devices,
   selectedDeviceId,
+  selectedDeviceName,
+  deviceStatus,
   onDeviceChange,
   onRefresh,
   onOpenSettings,
@@ -22,12 +28,41 @@ export function TopBar({
 }: TopBarProps) {
   const deviceOptions = devices.map((device) => ({
     value: device.id,
-    label: device.available ? device.name : `${device.name} (offline)`,
+    label: device.isDefault ? `${device.name} (default)` : device.name,
   }));
-  const selectedDevice = devices.find(
-    (device) => device.id === selectedDeviceId,
-  );
-  const connected = selectedDevice?.available === true;
+
+  if (deviceStatus === "disconnected") {
+    deviceOptions.unshift({
+      value: selectedDeviceId,
+      label: `${selectedDeviceName ?? "Mikrofon"} (disconnected)`,
+    });
+  }
+  if (deviceStatus === "empty") {
+    deviceOptions.push({ value: "", label: "Tidak ada mikrofon" });
+  }
+
+  const statusLabel =
+    deviceStatus === "connected"
+      ? "Terhubung"
+      : deviceStatus === "disconnected"
+        ? "Disconnected"
+        : deviceStatus === "loading"
+          ? "Memuat…"
+          : "Tidak ada mikrofon";
+
+  const statusTone =
+    deviceStatus === "connected"
+      ? "border-emerald-400/20 bg-emerald-400/10 text-emerald-300"
+      : deviceStatus === "disconnected"
+        ? "border-amber-400/20 bg-amber-400/10 text-amber-300"
+        : "border-white/10 bg-white/5 text-slate-400";
+
+  const dotTone =
+    deviceStatus === "connected"
+      ? "bg-emerald-400"
+      : deviceStatus === "disconnected"
+        ? "bg-amber-400"
+        : "bg-slate-500";
 
   return (
     <header className="flex h-14 shrink-0 items-center gap-3 border-b border-white/10 bg-card px-4">
@@ -51,6 +86,7 @@ export function TopBar({
           value={selectedDeviceId}
           options={deviceOptions}
           onChange={onDeviceChange}
+          disabled={devices.length === 0}
           className="w-40 min-w-0 sm:w-52"
         />
 
@@ -66,19 +102,14 @@ export function TopBar({
 
         <span
           role="status"
-          className={`inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full border px-2.5 py-1 text-xs font-medium ${
-            connected
-              ? "border-emerald-400/20 bg-emerald-400/10 text-emerald-300"
-              : "border-white/10 bg-white/5 text-slate-400"
-          }`}
+          data-status={deviceStatus}
+          className={`inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full border px-2.5 py-1 text-xs font-medium ${statusTone}`}
         >
           <span
             aria-hidden="true"
-            className={`h-1.5 w-1.5 rounded-full ${
-              connected ? "bg-emerald-400" : "bg-slate-500"
-            }`}
+            className={`h-1.5 w-1.5 rounded-full ${dotTone}`}
           />
-          {connected ? "Terhubung" : "Tidak tersambung"}
+          {statusLabel}
         </span>
 
         <button
