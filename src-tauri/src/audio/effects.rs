@@ -3,9 +3,10 @@
 //! Semua parameter disimpan sebagai atomik agar callback audio dapat membaca
 //! snapshot tanpa lock dan tanpa alokasi.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 
 use crate::dsp::dynamics::EffectsParams;
+use crate::dsp::eq::{EqBandParams, EqFilterType, EqParams, EQ_BAND_COUNT};
 
 /// Parameter efek dalam bentuk atomik.
 #[derive(Debug, Default)]
@@ -94,6 +95,80 @@ impl SharedEffects {
     }
 }
 
+/// Satu band equalizer dalam bentuk atomik.
+#[derive(Debug, Default)]
+struct SharedEqBand {
+    filter_type: AtomicU8,
+    frequency_bits: AtomicU32,
+    gain_db_bits: AtomicU32,
+    q_bits: AtomicU32,
+}
+
+impl SharedEqBand {
+    fn apply(&self, band: &EqBandParams) {
+        self.filter_type
+            .store(band.filter_type.encode(), Ordering::Relaxed);
+        self.frequency_bits
+            .store(band.frequency.to_bits(), Ordering::Relaxed);
+        self.gain_db_bits
+            .store(band.gain_db.to_bits(), Ordering::Relaxed);
+        self.q_bits.store(band.q.to_bits(), Ordering::Relaxed);
+    }
+
+    fn snapshot(&self) -> EqBandParams {
+        EqBandParams {
+            filter_type: EqFilterType::decode(self.filter_type.load(Ordering::Relaxed)),
+            frequency: f32::from_bits(self.frequency_bits.load(Ordering::Relaxed)),
+            gain_db: f32::from_bits(self.gain_db_bits.load(Ordering::Relaxed)),
+            q: f32::from_bits(self.q_bits.load(Ordering::Relaxed)),
+        }
+    }
+}
+
+/// Parameter equalizer dalam bentuk atomik agar callback audio bebas lock.
+#[derive(Debug)]
+pub struct SharedEq {
+    enabled: AtomicBool,
+    bands: [SharedEqBand; EQ_BAND_COUNT],
+}
+
+impl SharedEq {
+    /// Membuat state dari parameter (di-clamp) tertentu.
+    pub fn new(params: &EqParams) -> Self {
+        let shared = Self {
+            enabled: AtomicBool::new(false),
+            bands: std::array::from_fn(|_| SharedEqBand::default()),
+        };
+        shared.apply(params);
+        shared
+    }
+
+    /// Menyimpan parameter yang sudah di-clamp dan mengembalikan nilai yang
+    /// benar-benar dipakai.
+    pub fn apply(&self, params: &EqParams) -> EqParams {
+        let clamped = params.clamped();
+        self.enabled.store(clamped.enabled, Ordering::Relaxed);
+        for (slot, band) in self.bands.iter().zip(clamped.bands.iter()) {
+            slot.apply(band);
+        }
+        clamped
+    }
+
+    /// Membaca snapshot konsisten untuk dipakai satu blok audio.
+    pub fn snapshot(&self) -> EqParams {
+        EqParams {
+            enabled: self.enabled.load(Ordering::Relaxed),
+            bands: std::array::from_fn(|index| self.bands[index].snapshot()),
+        }
+    }
+}
+
+impl Default for SharedEq {
+    fn default() -> Self {
+        Self::new(&EqParams::default())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -128,5 +203,37 @@ mod tests {
         assert!(!snapshot.gate_enabled);
         assert!(!snapshot.compressor_enabled);
         assert!(snapshot.limiter_enabled);
+    }
+
+    #[test]
+    fn shared_eq_clamps_and_roundtrips() {
+        let mut bands = EqParams::default().bands;
+        bands[0] = EqBandParams {
+            filter_type: EqFilterType::Peaking,
+            frequency: 99_999.0,
+            gain_db: -99.0,
+            q: 0.0,
+        };
+        bands[7].filter_type = EqFilterType::LowShelf;
+        let shared = SharedEq::new(&EqParams {
+            enabled: false,
+            bands,
+        });
+        let snapshot = shared.snapshot();
+        assert!(!snapshot.enabled);
+        assert_eq!(snapshot.bands[0].frequency, 20_000.0);
+        assert_eq!(snapshot.bands[0].gain_db, -12.0);
+        assert_eq!(snapshot.bands[0].q, 0.1);
+        assert_eq!(snapshot.bands[0].filter_type, EqFilterType::Peaking);
+        assert_eq!(snapshot.bands[7].filter_type, EqFilterType::LowShelf);
+    }
+
+    #[test]
+    fn shared_eq_defaults_match_eq_params() {
+        let shared = SharedEq::default();
+        let snapshot = shared.snapshot();
+        assert_eq!(snapshot, EqParams::default());
+        assert!(snapshot.enabled);
+        assert!(snapshot.bands.iter().all(|band| band.gain_db == 0.0));
     }
 }

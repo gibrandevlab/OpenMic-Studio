@@ -67,5 +67,17 @@ jobs:
         run: cargo test
         working-directory: src-tauri
 
-      - name: Build aplikasi Tauri tanpa bundel
-        run: npm run tauri build -- --no-bundle
+      - name: Build bundle installer
+        run: npm run tauri build
+
+      - name: Buat checksum SHA-256
+        run: node scripts/generate-checksums.mjs src-tauri/target/release/bundle SHA256SUMS-${{ matrix.os }}.txt
+
+      - name: Unggah artefak
+        uses: actions/upload-artifact@v4
+        with:
+          name: openmic-studio-${{ matrix.os }}
+          path: |
+            src-tauri/target/release/bundle/
+            SHA256SUMS-${{ matrix.os }}.txt
+          if-no-files-found: error

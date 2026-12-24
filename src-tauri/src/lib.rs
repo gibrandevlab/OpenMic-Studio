@@ -1,20 +1,39 @@
 pub mod audio;
 pub mod config;
 pub mod dsp;
+pub mod hotkey;
 pub mod recorder;
+pub mod tray;
 
 use audio::device::{list_devices, spawn_device_watcher};
 use audio::engine::{
-    get_audio_state, get_effects, set_effects, set_gain, set_monitor_device, set_monitor_enabled,
-    set_monitor_volume, set_mute, start_meter, stop_meter, AudioEngine,
+    get_audio_state, get_effects, get_eq, set_effects, set_eq, set_gain, set_monitor_device,
+    set_monitor_enabled, set_monitor_volume, set_mute, start_meter, stop_meter, AudioEngine,
 };
+use hotkey::{get_hotkey_status, set_mute_hotkey};
+use tauri_plugin_global_shortcut::ShortcutState;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let builder = tauri::Builder::default()
+        .plugin(
+            tauri_plugin_global_shortcut::Builder::new()
+                .with_handler(|app, _shortcut, event| {
+                    if event.state == ShortcutState::Pressed {
+                        tray::toggle_mute(app);
+                    }
+                })
+                .build(),
+        )
         .manage(AudioEngine::default())
         .setup(|app| {
-            spawn_device_watcher(app.handle().clone());
+            let handle = app.handle().clone();
+            tray::setup(&handle)?;
+            let hotkey_status = hotkey::setup(&handle);
+            if let Some(error) = hotkey_status.error {
+                eprintln!("Pintasan mute global tidak aktif: {error}");
+            }
+            spawn_device_watcher(handle);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -28,7 +47,11 @@ pub fn run() {
             set_monitor_volume,
             get_audio_state,
             get_effects,
-            set_effects
+            set_effects,
+            get_eq,
+            set_eq,
+            get_hotkey_status,
+            set_mute_hotkey
         ]);
 
     match builder.build(tauri::generate_context!()) {

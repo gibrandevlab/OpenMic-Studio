@@ -71,6 +71,29 @@ export interface EffectsParams {
   limiterCeiling: number;
 }
 
+export type EqFilterType = "peaking" | "lowShelf" | "highShelf";
+
+/** Parameter satu band equalizer (camelCase sesuai serde). */
+export interface EqBandParams {
+  filterType: EqFilterType;
+  frequency: number;
+  gainDb: number;
+  q: number;
+}
+
+/** Parameter equalizer 8 band di backend. */
+export interface EqParams {
+  enabled: boolean;
+  bands: EqBandParams[];
+}
+
+/** Status pintasan global mute dari backend. */
+export interface HotkeyStatus {
+  shortcut: string;
+  registered: boolean;
+  error: string | null;
+}
+
 export interface NavItem {
   id: TabId;
   label: string;
@@ -80,13 +103,6 @@ export interface Hotkey {
   keys: string[];
   key: string;
   label: string;
-}
-
-export interface EqBand {
-  id: string;
-  label: string;
-  frequency: number;
-  gain: number;
 }
 
 export interface EqPreset {

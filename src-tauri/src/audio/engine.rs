@@ -24,9 +24,10 @@ use ringbuf::{HeapCons, HeapProd, HeapRb};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, State};
 
-use super::effects::SharedEffects;
+use super::effects::{SharedEffects, SharedEq};
 use super::meter::{MeterPayload, MeterProcessor, CLIP_THRESHOLD};
 use crate::dsp::dynamics::{DynamicsChain, EffectsParams};
+use crate::dsp::eq::EqParams;
 use crate::dsp::gain::{
     clamp_gain_db, clamp_volume_percent, db_to_linear, percent_to_linear, SmoothedGain,
     DEFAULT_GAIN_DB, DEFAULT_MONITOR_VOLUME_PERCENT, SMOOTHING_TIME_MS,
@@ -248,6 +249,7 @@ struct SharedParams {
     /// True hanya saat stream output monitor benar-benar aktif.
     gate: AtomicBool,
     effects: SharedEffects,
+    eq: SharedEq,
 }
 
 impl Default for SharedParams {
@@ -258,6 +260,7 @@ impl Default for SharedParams {
             volume_percent_bits: AtomicU32::new(DEFAULT_MONITOR_VOLUME_PERCENT.to_bits()),
             gate: AtomicBool::new(false),
             effects: SharedEffects::new(&EffectsParams::default()),
+            eq: SharedEq::default(),
         }
     }
 }
@@ -401,6 +404,18 @@ impl AudioEngine {
     pub fn set_effects(&self, params: EffectsParams) -> Result<EffectsParams, String> {
         let state = self.lock_state()?;
         Ok(state.params.effects.apply(&params))
+    }
+
+    /// Membaca parameter equalizer saat ini.
+    pub fn eq(&self) -> Result<EqParams, String> {
+        let state = self.lock_state()?;
+        Ok(state.params.eq.snapshot())
+    }
+
+    /// Mengatur parameter equalizer; nilai di-clamp dan dikembalikan.
+    pub fn set_eq(&self, params: EqParams) -> Result<EqParams, String> {
+        let state = self.lock_state()?;
+        Ok(state.params.eq.apply(&params))
     }
 
     /// Menyalakan/mematikan monitor. Menyalakan tanpa input yang aktif akan
@@ -847,6 +862,7 @@ where
                     chain.reset();
                 }
                 chain.set_params(&params.effects.snapshot());
+                chain.set_eq(&params.eq.snapshot());
             }
             let mut dropped = 0u64;
 
@@ -1305,8 +1321,14 @@ pub async fn set_gain(engine: State<'_, AudioEngine>, gain_db: f32) -> Result<f3
 
 /// Command Tauri: mute/unmute monitor dan rekaman.
 #[tauri::command]
-pub async fn set_mute(engine: State<'_, AudioEngine>, muted: bool) -> Result<(), String> {
-    engine.set_muted(muted)
+pub async fn set_mute(
+    engine: State<'_, AudioEngine>,
+    app: AppHandle,
+    muted: bool,
+) -> Result<(), String> {
+    engine.set_muted(muted)?;
+    crate::tray::sync_mute(&app, muted);
+    Ok(())
 }
 
 /// Command Tauri: nyalakan/matikan monitoring.
@@ -1357,6 +1379,18 @@ pub async fn set_effects(
     params: EffectsParams,
 ) -> Result<EffectsParams, String> {
     engine.set_effects(params)
+}
+
+/// Command Tauri: baca parameter equalizer 8 band.
+#[tauri::command]
+pub async fn get_eq(engine: State<'_, AudioEngine>) -> Result<EqParams, String> {
+    engine.eq()
+}
+
+/// Command Tauri: atur parameter equalizer 8 band (di-clamp di backend).
+#[tauri::command]
+pub async fn set_eq(engine: State<'_, AudioEngine>, params: EqParams) -> Result<EqParams, String> {
+    engine.set_eq(params)
 }
 
 #[cfg(test)]
@@ -1486,6 +1520,30 @@ mod tests {
         assert_eq!(applied.compressor_makeup, 0.0);
         assert_eq!(applied.limiter_ceiling, 0.0);
         assert_eq!(engine.effects().expect("efek tersimpan"), applied);
+    }
+
+    #[test]
+    fn engine_clamps_eq_and_returns_applied_values() {
+        let engine = AudioEngine::default();
+        let defaults = engine.eq().expect("eq default");
+        assert_eq!(defaults, EqParams::default());
+        assert!(defaults.enabled);
+        assert!(defaults.bands.iter().all(|band| band.gain_db == 0.0));
+
+        let mut bands = defaults.bands;
+        bands[3].gain_db = 99.0;
+        bands[3].frequency = 0.0;
+        bands[3].q = 99.0;
+        let applied = engine
+            .set_eq(EqParams {
+                enabled: true,
+                bands,
+            })
+            .expect("set eq");
+        assert_eq!(applied.bands[3].gain_db, 12.0);
+        assert_eq!(applied.bands[3].frequency, 20.0);
+        assert_eq!(applied.bands[3].q, 10.0);
+        assert_eq!(engine.eq().expect("eq tersimpan"), applied);
     }
 
     #[test]

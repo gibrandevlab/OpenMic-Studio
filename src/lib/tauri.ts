@@ -4,6 +4,8 @@ import type {
   AudioState,
   DeviceLists,
   EffectsParams,
+  EqParams,
+  HotkeyStatus,
   MeterPayload,
   MonitorStatus,
 } from "../types";
@@ -16,6 +18,9 @@ export const METER_EVENT = "meter";
 
 /** Event status monitor dari backend. */
 export const MONITOR_STATUS_EVENT = "monitor-status";
+
+/** Event status mute dari backend (tray, pintasan global, atau command). */
+export const MUTE_CHANGED_EVENT = "mute-changed";
 
 /** True bila kode berjalan di dalam WebView Tauri, bukan browser biasa. */
 export function isTauriRuntime(): boolean {
@@ -90,6 +95,34 @@ export function getEffects(): Promise<EffectsParams> {
 /** Atur parameter efek dinamis; mengembalikan nilai yang di-clamp backend. */
 export function setEffects(params: EffectsParams): Promise<EffectsParams> {
   return invoke<EffectsParams>("set_effects", { params });
+}
+
+/** Baca parameter equalizer 8 band dari backend. */
+export function getEq(): Promise<EqParams> {
+  return invoke<EqParams>("get_eq");
+}
+
+/** Atur parameter equalizer 8 band; mengembalikan nilai yang di-clamp backend. */
+export function setEq(params: EqParams): Promise<EqParams> {
+  return invoke<EqParams>("set_eq", { params });
+}
+
+/** Baca status pintasan global mute dari backend. */
+export function getHotkeyStatus(): Promise<HotkeyStatus> {
+  return invoke<HotkeyStatus>("get_hotkey_status");
+}
+
+/** Ganti pintasan global mute; menolak bila bentrok dengan aplikasi lain. */
+export function setMuteHotkey(shortcut: string): Promise<HotkeyStatus> {
+  return invoke<HotkeyStatus>("set_mute_hotkey", { shortcut });
+}
+
+export function onMuteChanged(
+  handler: (muted: boolean) => void,
+): Promise<UnlistenFn> {
+  return listen<boolean>(MUTE_CHANGED_EVENT, (event) => {
+    handler(event.payload);
+  });
 }
 
 export function onMonitorStatus(

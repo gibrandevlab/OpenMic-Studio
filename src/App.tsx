@@ -10,17 +10,21 @@ import {
   MUTE_HOTKEY,
 } from "./data/mock";
 import { pickSampleRate } from "./lib/audio";
+import { hotkeyFromLabel, matchesHotkeyLabel } from "./lib/hotkey";
 import {
+  getHotkeyStatus,
   isTauriRuntime,
   listDevices,
   onDevicesChanged,
   onMeter,
+  onMuteChanged,
   onMonitorStatus,
   setGain,
   setMonitorDevice,
   setMonitorEnabled,
   setMonitorVolume,
   setMute,
+  setMuteHotkey,
   startMeter,
   stopMeter,
 } from "./lib/tauri";
@@ -33,6 +37,7 @@ import { SettingsPage } from "./pages/SettingsPage";
 import type {
   AudioDeviceInfo,
   DeviceLists,
+  HotkeyStatus,
   MeterPayload,
   MonitorStatus,
   TabId,
@@ -64,6 +69,11 @@ function App() {
   const [meterError, setMeterError] = useState<string | null>(null);
   const [devicesLoading, setDevicesLoading] = useState(true);
   const [muted, setMuted] = useState(false);
+  const [hotkey, setHotkey] = useState<HotkeyStatus>({
+    shortcut: MUTE_HOTKEY.label,
+    registered: false,
+    error: null,
+  });
   const [meter, setMeter] = useState<MeterPayload | null>(null);
   const [gainDb, setGainDb] = useState(CONTROL_DEFAULTS.gainDb);
   const [monitorEnabled, setMonitorEnabledState] = useState(false);
@@ -159,18 +169,86 @@ function App() {
 
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (
-        event.ctrlKey &&
-        event.shiftKey &&
-        event.key.toLowerCase() === MUTE_HOTKEY.key
-      ) {
-        event.preventDefault();
-        setMuted((previous) => !previous);
+      // Di Tauri, pintasan global backend yang menangani bila terdaftar.
+      if (isTauriRuntime() && hotkey.registered) {
+        return;
       }
+      if (!matchesHotkeyLabel(event, hotkey.shortcut)) {
+        return;
+      }
+      event.preventDefault();
+      setMuted((previous) => !previous);
     };
 
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [hotkey.registered, hotkey.shortcut]);
+
+  useEffect(() => {
+    if (!isTauriRuntime()) {
+      return;
+    }
+    let disposed = false;
+    getHotkeyStatus()
+      .then((status) => {
+        if (!disposed) {
+          setHotkey(status);
+        }
+      })
+      .catch((error) => {
+        if (!disposed) {
+          setHotkey((previous) => ({
+            ...previous,
+            error: toErrorMessage(error),
+          }));
+        }
+      });
+    return () => {
+      disposed = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!isTauriRuntime()) {
+      return;
+    }
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+
+    onMuteChanged((nextMuted) => {
+      if (!disposed) {
+        setMuted(nextMuted);
+      }
+    })
+      .then((stop) => {
+        if (disposed) {
+          stop();
+        } else {
+          unlisten = stop;
+        }
+      })
+      .catch((error) => {
+        if (!disposed) {
+          setMeterError(toErrorMessage(error));
+        }
+      });
+
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, []);
+
+  const handleHotkeyChange = useCallback(async (shortcut: string) => {
+    if (!isTauriRuntime()) {
+      setHotkey({ shortcut, registered: false, error: null });
+      return;
+    }
+    const status = await setMuteHotkey(shortcut);
+    setHotkey(status);
+    if (status.error) {
+      throw new Error(status.error);
+    }
   }, []);
 
   useEffect(() => {
@@ -496,7 +574,7 @@ function App() {
               <LibraryPage />
             </div>
             <div hidden={activeTab !== "settings"}>
-              <SettingsPage />
+              <SettingsPage hotkey={hotkey} onHotkeyChange={handleHotkeyChange} />
             </div>
           </div>
         </main>
@@ -508,7 +586,7 @@ function App() {
         channels={activeDevice?.channels ?? 2}
         clipping={meter?.clipping ?? false}
         muted={muted}
-        hotkey={MUTE_HOTKEY}
+        hotkey={hotkeyFromLabel(hotkey.shortcut)}
       />
     </div>
   );

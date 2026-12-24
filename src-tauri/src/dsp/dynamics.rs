@@ -6,6 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::eq::{EqParams, EqProcessor};
 use super::processor::Processor;
 
 /// Rentang frekuensi HPF dalam Hz.
@@ -583,12 +584,12 @@ impl Processor for Limiter {
     }
 }
 
-/// Rantai lengkap efek dinamis sesuai urutan sampel: HPF → gate → compressor
-/// → limiter.
+/// Rantai efek sesuai urutan sampel: HPF → gate → EQ → compressor → limiter.
 #[derive(Debug, Clone)]
 pub struct DynamicsChain {
     hpf: HighPassFilter,
     gate: NoiseGate,
+    eq: EqProcessor,
     compressor: Compressor,
     limiter: Limiter,
 }
@@ -599,6 +600,7 @@ impl DynamicsChain {
         Self {
             hpf: HighPassFilter::new(sample_rate),
             gate: NoiseGate::new(sample_rate),
+            eq: EqProcessor::new(sample_rate),
             compressor: Compressor::new(sample_rate),
             limiter: Limiter::new(sample_rate),
         }
@@ -625,6 +627,11 @@ impl DynamicsChain {
         self.limiter
             .set_params(&(params.limiter_enabled, params.limiter_ceiling));
     }
+
+    /// Mengatur parameter equalizer yang berada di antara gate dan compressor.
+    pub fn set_eq(&mut self, params: &EqParams) {
+        self.eq.set_params(params);
+    }
 }
 
 impl Processor for DynamicsChain {
@@ -633,6 +640,7 @@ impl Processor for DynamicsChain {
     fn process(&mut self, samples: &mut [f32]) {
         Processor::process(&mut self.hpf, samples);
         Processor::process(&mut self.gate, samples);
+        Processor::process(&mut self.eq, samples);
         Processor::process(&mut self.compressor, samples);
         Processor::process(&mut self.limiter, samples);
     }
@@ -644,6 +652,7 @@ impl Processor for DynamicsChain {
     fn reset(&mut self) {
         Processor::reset(&mut self.hpf);
         Processor::reset(&mut self.gate);
+        Processor::reset(&mut self.eq);
         Processor::reset(&mut self.compressor);
         Processor::reset(&mut self.limiter);
     }

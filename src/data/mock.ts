@@ -1,7 +1,5 @@
 import type {
   AudioDeviceInfo,
-  EqBand,
-  EqPreset,
   EffectsParams,
   Hotkey,
   NavItem,
@@ -82,26 +80,6 @@ export const CONTROL_DEFAULTS = {
   gainDb: 0,
   monitorVolumePercent: 80,
 };
-
-export const EQ_BANDS: EqBand[] = [
-  { id: "low", label: "Rendah", frequency: 80, gain: 0 },
-  { id: "low-mid", label: "Rendah-tengah", frequency: 250, gain: 0 },
-  { id: "mid", label: "Tengah", frequency: 1000, gain: 0 },
-  { id: "high-mid", label: "Tinggi-tengah", frequency: 4000, gain: 0 },
-  { id: "high", label: "Tinggi", frequency: 10000, gain: 0 },
-];
-
-export const EQ_PRESETS: EqPreset[] = [
-  { value: "flat", label: "Flat", gains: [0, 0, 0, 0, 0] },
-  { value: "voice", label: "Vokal", gains: [-2, 1, 3, 2, 1] },
-  { value: "podcast", label: "Podcast", gains: [-3, 0, 2, 3, 1] },
-  { value: "music", label: "Musik", gains: [2, 1, 0, 1, 2] },
-];
-
-export const EQ_DEFAULT_PRESET = "flat";
-export const EQ_CUSTOM_VALUE = "custom";
-export const EQ_CUSTOM_LABEL = "Kustom";
-export const EQ_GAIN_RANGE = { min: -12, max: 12, step: 0.5 };
 
 export const EFFECT_DEFAULTS: EffectsParams = {
   hpfEnabled: true,
