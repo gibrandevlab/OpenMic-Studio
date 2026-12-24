@@ -8,9 +8,9 @@
 | 04-engine-meter | selesai (lokal + stream nyata) |
 | 05-gain-monitor | selesai (lokal + monitor nyata 10 menit Windows) |
 | 06-dsp-dinamika | selesai (lokal) |
-| 07-eq | selesai (lokal) |
+| 07-eq | selesai (lokal; commit 7c85ee7) |
 | 08–11 | belum |
-| 12-integrasi-rilis | selesai (lokal; artefak CI/rilis belum terverifikasi) |
+| 12-integrasi-rilis | selesai (lokal; commit 7c85ee7; artefak CI/rilis belum terverifikasi) |
 
 ## 01–06 (ringkas)
 - 01: scaffold Tauri v2 + React 19 + TS strict + Vite + Tailwind v4; versi terkunci.
