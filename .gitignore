@@ -1,0 +1,17 @@
+# Dependensi dan hasil build frontend
+node_modules/
+dist/
+dist-ssr/
+*.local
+
+# Hasil build Rust/Tauri
+src-tauri/target/
+src-tauri/gen/schemas/
+
+# Log dan berkas editor/OS
+*.log
+.DS_Store
+.idea/
+.vscode/*
+!.vscode/extensions.json
+*.sw?
