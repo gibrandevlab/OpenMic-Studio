@@ -8,7 +8,8 @@ use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
@@ -111,7 +112,7 @@ impl SidecarProcess {
             .arg(script_path)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::inherit())
             .spawn()
             .map_err(|error| format!("Gagal menjalankan sidecar Python: {error}"))?;
 
@@ -165,6 +166,7 @@ impl SidecarProcess {
 pub struct VoiceChangerManager {
     inner: Mutex<VoiceChangerState>,
     sidecar: Mutex<Option<SidecarProcess>>,
+    enabled_flag: Arc<AtomicBool>,
     models_dir: PathBuf,
 }
 
@@ -190,11 +192,63 @@ impl VoiceChangerManager {
         Self {
             inner: Mutex::new(state),
             sidecar: Mutex::new(None),
+            enabled_flag: Arc::new(AtomicBool::new(false)),
             models_dir,
         }
     }
 
+    /// Flag atomik lock-free untuk callback audio `cpal`.
+    pub fn enabled_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.enabled_flag)
+    }
+
+    /// Proses satu chunk audio mono `f32` lewat sidecar RVC v2.
+    pub fn process_chunk(&self, samples: &[f32], sample_rate: u32) -> Result<Vec<f32>, String> {
+        if samples.is_empty() || !self.enabled_flag.load(Ordering::Relaxed) {
+            return Ok(samples.to_vec());
+        }
+        let mut bytes = Vec::with_capacity(samples.len() * 4);
+        for &sample in samples {
+            bytes.extend_from_slice(&sample.to_le_bytes());
+        }
+        let audio_b64 = base64_encode(&bytes);
+
+        let mut guard = self
+            .sidecar
+            .lock()
+            .map_err(|_| "Gagal mengunci sidecar voice changer.".to_string())?;
+        let Some(proc) = guard.as_mut() else {
+            return Ok(samples.to_vec());
+        };
+
+        let resp = proc.send_command(&serde_json::json!({
+            "cmd": "process_audio",
+            "audioB64": audio_b64,
+            "sampleRate": sample_rate,
+        }))?;
+
+        if resp.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+            let msg = resp
+                .get("error")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Sidecar gagal memproses chunk audio.");
+            return Err(msg.to_string());
+        }
+
+        let out_b64 = resp.get("audioB64").and_then(|v| v.as_str()).unwrap_or("");
+        if out_b64.is_empty() {
+            return Ok(Vec::new());
+        }
+        let out_bytes = base64_decode(out_b64)?;
+        let mut out_samples = Vec::with_capacity(out_bytes.len() / 4);
+        for &chunk in out_bytes.as_chunks::<4>().0 {
+            out_samples.push(f32::from_le_bytes(chunk));
+        }
+        Ok(out_samples)
+    }
+
     pub fn shutdown(&self) {
+        self.enabled_flag.store(false, Ordering::Relaxed);
         if let Ok(mut guard) = self.sidecar.lock() {
             if let Some(mut proc) = guard.take() {
                 proc.shutdown();
@@ -293,13 +347,30 @@ fn detect_python() -> PythonEnvStatus {
         }
     }
 
-    let candidates: &[&str] = if cfg!(target_os = "windows") {
-        &["python", "py"]
-    } else {
-        &["python3", "python"]
-    };
+    let mut candidates: Vec<String> = Vec::new();
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+            let base = PathBuf::from(local_app_data)
+                .join("Programs")
+                .join("Python");
+            for ver in ["Python312", "Python311", "Python310", "Python313"] {
+                let candidate = base.join(ver).join("python.exe");
+                if candidate.is_file() {
+                    candidates.push(candidate.to_string_lossy().to_string());
+                }
+            }
+        }
+        candidates.push("py".to_string());
+        candidates.push("python".to_string());
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        candidates.push("python3".to_string());
+        candidates.push("python".to_string());
+    }
 
-    for exe in candidates {
+    for exe in &candidates {
         let output = Command::new(exe).arg("--version").output();
         if let Ok(out) = output {
             if out.status.success() {
@@ -308,7 +379,7 @@ fn detect_python() -> PythonEnvStatus {
                 let version = if !stdout.is_empty() { stdout } else { stderr };
                 return PythonEnvStatus {
                     available: true,
-                    executable: Some((*exe).to_string()),
+                    executable: Some(exe.clone()),
                     version: if version.is_empty() {
                         None
                     } else {
@@ -332,7 +403,7 @@ fn detect_python() -> PythonEnvStatus {
 
 #[tauri::command]
 pub fn get_voice_changer_state(
-    manager: State<'_, VoiceChangerManager>,
+    manager: State<'_, Arc<VoiceChangerManager>>,
 ) -> Result<VoiceChangerState, String> {
     let state = manager
         .inner
@@ -343,7 +414,7 @@ pub fn get_voice_changer_state(
 
 #[tauri::command]
 pub fn list_voice_models(
-    manager: State<'_, VoiceChangerManager>,
+    manager: State<'_, Arc<VoiceChangerManager>>,
 ) -> Result<Vec<VoiceModelInfo>, String> {
     Ok(manager.list_models())
 }
@@ -354,7 +425,7 @@ pub fn check_python_env() -> Result<PythonEnvStatus, String> {
 }
 
 #[tauri::command]
-pub fn install_voice_engine() -> Result<PythonEnvStatus, String> {
+pub async fn install_voice_engine() -> Result<PythonEnvStatus, String> {
     let base_py = detect_python();
     if !base_py.available {
         return Err(
@@ -405,8 +476,8 @@ pub fn install_voice_engine() -> Result<PythonEnvStatus, String> {
 }
 
 #[tauri::command]
-pub fn set_voice_changer_enabled(
-    manager: State<'_, VoiceChangerManager>,
+pub async fn set_voice_changer_enabled(
+    manager: State<'_, Arc<VoiceChangerManager>>,
     enabled: bool,
 ) -> Result<VoiceChangerState, String> {
     let mut state = manager
@@ -478,6 +549,7 @@ pub fn set_voice_changer_enabled(
                 state.sidecar_ready = true;
                 state.status = format!("Aktif (sidecar berjalan) — {}", entry.name);
                 state.error = None;
+                manager.enabled_flag.store(true, Ordering::Relaxed);
             }
             Ok(resp) => {
                 proc.shutdown();
@@ -512,7 +584,7 @@ pub fn set_voice_changer_enabled(
 
 #[tauri::command]
 pub fn set_voice_changer_model(
-    manager: State<'_, VoiceChangerManager>,
+    manager: State<'_, Arc<VoiceChangerManager>>,
     model_id: String,
 ) -> Result<VoiceChangerState, String> {
     let entry = VoiceChangerManager::find_entry(&model_id)
@@ -539,7 +611,7 @@ pub fn set_voice_changer_model(
 
 #[tauri::command]
 pub fn set_voice_changer_pitch(
-    manager: State<'_, VoiceChangerManager>,
+    manager: State<'_, Arc<VoiceChangerManager>>,
     pitch_semitones: i32,
 ) -> Result<VoiceChangerState, String> {
     let mut state = manager
@@ -552,7 +624,7 @@ pub fn set_voice_changer_pitch(
 
 #[tauri::command]
 pub fn download_voice_model(
-    manager: State<'_, VoiceChangerManager>,
+    manager: State<'_, Arc<VoiceChangerManager>>,
     model_id: String,
 ) -> Result<VoiceModelInfo, String> {
     let entry = VoiceChangerManager::find_entry(&model_id)
@@ -604,7 +676,7 @@ pub fn download_voice_model(
 
 #[tauri::command]
 pub fn delete_voice_model(
-    manager: State<'_, VoiceChangerManager>,
+    manager: State<'_, Arc<VoiceChangerManager>>,
     model_id: String,
 ) -> Result<Vec<VoiceModelInfo>, String> {
     let entry = VoiceChangerManager::find_entry(&model_id)
@@ -623,6 +695,71 @@ pub fn delete_voice_model(
     }
 
     Ok(manager.list_models())
+}
+
+fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = if chunk.len() > 1 {
+            u32::from(chunk[1])
+        } else {
+            0
+        };
+        let b2 = if chunk.len() > 2 {
+            u32::from(chunk[2])
+        } else {
+            0
+        };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((n >> 6) & 63) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(n & 63) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
+    fn val(b: u8) -> Result<u32, String> {
+        match b {
+            b'A'..=b'Z' => Ok(u32::from(b - b'A')),
+            b'a'..=b'z' => Ok(u32::from(b - b'a') + 26),
+            b'0'..=b'9' => Ok(u32::from(b - b'0') + 52),
+            b'+' => Ok(62),
+            b'/' => Ok(63),
+            _ => Err("Karakter base64 tidak valid.".to_string()),
+        }
+    }
+    let clean: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    let mut out = Vec::with_capacity(clean.len() / 4 * 3);
+    for chunk in clean.chunks(4) {
+        if chunk.len() < 4 {
+            break;
+        }
+        let n0 = val(chunk[0])?;
+        let n1 = val(chunk[1])?;
+        let n2 = if chunk[2] == b'=' { 0 } else { val(chunk[2])? };
+        let n3 = if chunk[3] == b'=' { 0 } else { val(chunk[3])? };
+        let n = (n0 << 18) | (n1 << 12) | (n2 << 6) | n3;
+        out.push(((n >> 16) & 0xff) as u8);
+        if chunk[2] != b'=' {
+            out.push(((n >> 8) & 0xff) as u8);
+        }
+        if chunk[3] != b'=' {
+            out.push((n & 0xff) as u8);
+        }
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

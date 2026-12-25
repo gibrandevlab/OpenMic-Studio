@@ -114,6 +114,7 @@ export function VoiceChangerPage() {
   const [pythonEnv, setPythonEnv] = useState<PythonEnvStatus | null>(null);
   const [busyModelId, setBusyModelId] = useState<string | null>(null);
   const [installingEngine, setInstallingEngine] = useState(false);
+  const [toggling, setToggling] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
 
@@ -159,6 +160,7 @@ export function VoiceChangerPage() {
       }));
       return;
     }
+    setToggling(true);
     try {
       const next = await setVoiceChangerEnabled(enabled);
       setState(next);
@@ -167,6 +169,8 @@ export function VoiceChangerPage() {
       }
     } catch (err) {
       setError(toErrorMessage(err));
+    } finally {
+      setToggling(false);
     }
   };
 
@@ -281,8 +285,9 @@ export function VoiceChangerPage() {
         >
           <Toggle
             label="Aktifkan Voice Changer"
-            description={state.status}
+            description={toggling ? "Memuat model RVC... (lihat terminal untuk progress)" : state.status}
             checked={state.enabled}
+            disabled={toggling}
             onChange={(checked) => {
               void handleToggleEnabled(checked);
             }}

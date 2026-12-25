@@ -38,6 +38,7 @@ use crate::dsp::processor::Processor;
 use crate::dsp::resampler::MonitorResampler;
 use crate::dsp::stream_resampler::{StreamResampler, MAX_OUTPUT_PER_INPUT};
 use crate::recorder::{Recorder, RecorderCapture, RECORDER_RING_CAPACITY};
+use crate::voice_changer::VoiceChangerManager;
 
 /// Event level meter dari backend ke UI.
 pub const METER_EVENT: &str = "meter";
@@ -343,20 +344,25 @@ pub struct AudioState {
 pub struct AudioEngine {
     state: Mutex<EngineState>,
     recorder: Arc<Recorder>,
+    voice_changer: Arc<VoiceChangerManager>,
 }
 
 impl Default for AudioEngine {
     fn default() -> Self {
-        Self::new(Arc::new(Recorder::new()))
+        Self::new(
+            Arc::new(Recorder::new()),
+            Arc::new(VoiceChangerManager::new()),
+        )
     }
 }
 
 impl AudioEngine {
-    /// Membuat engine dengan pengelola perekam bersama.
-    pub fn new(recorder: Arc<Recorder>) -> Self {
+    /// Membuat engine dengan pengelola perekam dan voice changer bersama.
+    pub fn new(recorder: Arc<Recorder>, voice_changer: Arc<VoiceChangerManager>) -> Self {
         Self {
             state: Mutex::new(EngineState::default()),
             recorder,
+            voice_changer,
         }
     }
 
@@ -396,6 +402,7 @@ impl AudioEngine {
             Arc::clone(&state.params),
             app.clone(),
             self.recorder.capture(),
+            Arc::clone(&self.voice_changer),
         )?;
         state.input = Some(input);
         if state.monitor_enabled {
@@ -838,6 +845,7 @@ fn spawn_input_stream(
     params: Arc<SharedParams>,
     app: AppHandle,
     recorder: Arc<RecorderCapture>,
+    voice_changer: Arc<VoiceChangerManager>,
 ) -> Result<ActiveInput, String> {
     let running = Arc::new(AtomicBool::new(true));
     let slot = Arc::new(MeterSlot::default());
@@ -863,6 +871,7 @@ fn spawn_input_stream(
     let thread_params = Arc::clone(&params);
     let thread_metrics = Arc::clone(&metrics);
     let thread_recorder = Arc::clone(&recorder);
+    let thread_voice_changer = Arc::clone(&voice_changer);
     let stream_thread = thread::Builder::new()
         .name("audio-stream".to_string())
         .spawn(move || {
@@ -876,6 +885,7 @@ fn spawn_input_stream(
                 &thread_params,
                 &thread_metrics,
                 &thread_recorder,
+                &thread_voice_changer,
             );
             match opened {
                 Ok((stream, sample_rate)) => {
@@ -960,6 +970,7 @@ fn open_input_stream(
     params: &Arc<SharedParams>,
     metrics: &Arc<MonitorMetrics>,
     recorder: &Arc<RecorderCapture>,
+    voice_changer: &Arc<VoiceChangerManager>,
 ) -> Result<(cpal::Stream, u32), String> {
     let host = cpal::default_host();
     let id: cpal::DeviceId = device_id
@@ -1008,6 +1019,7 @@ fn open_input_stream(
             params,
             metrics,
             recorder,
+            voice_changer,
         ),
         SampleFormat::I16 => build_input_stream::<i16>(
             &device,
@@ -1022,6 +1034,7 @@ fn open_input_stream(
             params,
             metrics,
             recorder,
+            voice_changer,
         ),
         SampleFormat::U16 => build_input_stream::<u16>(
             &device,
@@ -1036,6 +1049,7 @@ fn open_input_stream(
             params,
             metrics,
             recorder,
+            voice_changer,
         ),
         other => return Err(unsupported_sample_format(other)),
     }
@@ -1094,6 +1108,7 @@ fn build_input_stream<T>(
     params: &Arc<SharedParams>,
     metrics: &Arc<MonitorMetrics>,
     recorder: &Arc<RecorderCapture>,
+    voice_changer: &Arc<VoiceChangerManager>,
 ) -> Result<cpal::Stream, cpal::Error>
 where
     T: cpal::SizedSample + SampleToF32,
@@ -1109,6 +1124,42 @@ where
     let mut rec_resampler_48 = StreamResampler::new(sample_rate, 48_000);
     let mut last_rec_session = recorder.session_id();
     let mut was_processing = false;
+    let vc_in_rb = HeapRb::<f32>::new(RING_CAPACITY_SAMPLES * 4);
+    let (mut vc_in_prod, mut vc_in_cons) = vc_in_rb.split();
+    let vc_out_rb = HeapRb::<f32>::new(RING_CAPACITY_SAMPLES * 4);
+    let (mut vc_out_prod, mut vc_out_cons) = vc_out_rb.split();
+    let vc_flag = voice_changer.enabled_flag();
+    let vc_worker_flag = Arc::clone(&vc_flag);
+    let vc_worker_running = Arc::clone(running);
+    let vc_worker_mgr = Arc::clone(voice_changer);
+    let _vc_worker = thread::Builder::new()
+        .name("openmic-vc-worker".into())
+        .spawn(move || {
+            let chunk_size = (sample_rate as usize / 2).max(8_192);
+            let mut buf = Vec::with_capacity(chunk_size);
+            while vc_worker_running.load(Ordering::Relaxed) {
+                while buf.len() < chunk_size {
+                    if let Some(s) = vc_in_cons.try_pop() {
+                        buf.push(s);
+                    } else {
+                        break;
+                    }
+                }
+                if buf.len() >= chunk_size && vc_worker_flag.load(Ordering::Relaxed) {
+                    if let Ok(converted) = vc_worker_mgr.process_chunk(&buf, sample_rate) {
+                        for s in converted {
+                            let _ = vc_out_prod.try_push(s);
+                        }
+                    }
+                    buf.clear();
+                } else {
+                    if !vc_worker_flag.load(Ordering::Relaxed) {
+                        buf.clear();
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                }
+            }
+        });
 
     device.build_input_stream::<T, _, _>(
         *config,
@@ -1164,11 +1215,17 @@ where
                     processed = mono * gain.next_sample();
                     chain.process(std::slice::from_mut(&mut processed));
                 }
-                if monitoring && producer.try_push(processed).is_err() {
+                let out_sample = if need_processing && vc_flag.load(Ordering::Relaxed) {
+                    let _ = vc_in_prod.try_push(processed);
+                    vc_out_cons.try_pop().unwrap_or(0.0)
+                } else {
+                    processed
+                };
+                if monitoring && producer.try_push(out_sample).is_err() {
                     dropped += 1;
                 }
                 if virtual_sending {
-                    let _ = virt_producer.try_push(processed);
+                    let _ = virt_producer.try_push(out_sample);
                 }
                 if recording {
                     // Mute membungkam rekaman juga; sumber raw = sebelum gain.

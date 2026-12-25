@@ -23,8 +23,8 @@ use tauri_plugin_global_shortcut::ShortcutState;
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let recorder = Arc::new(recorder::Recorder::new());
-    let engine = AudioEngine::new(Arc::clone(&recorder));
-    let voice_changer = voice_changer::VoiceChangerManager::new();
+    let voice_changer = Arc::new(voice_changer::VoiceChangerManager::new());
+    let engine = AudioEngine::new(Arc::clone(&recorder), Arc::clone(&voice_changer));
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(
@@ -100,7 +100,7 @@ pub fn run() {
                 let _ = app_handle.state::<AudioEngine>().stop();
                 let _ = app_handle.state::<Arc<recorder::Recorder>>().stop();
                 app_handle
-                    .state::<voice_changer::VoiceChangerManager>()
+                    .state::<Arc<voice_changer::VoiceChangerManager>>()
                     .shutdown();
             }
         }),

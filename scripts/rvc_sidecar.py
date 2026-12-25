@@ -16,15 +16,23 @@ Catatan:
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import sys
+import tempfile
 from typing import Any, Optional
 
 
+# Simpan handle stdout asli khusus untuk IPC JSON Lines agar log dari
+# fairseq/rvc_python/tqdm tidak merusak parsing JSON di Rust.
+_IPC_OUT = sys.stdout
+sys.stdout = sys.stderr
+
+
 def send(payload: dict[str, Any]) -> None:
-    sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
-    sys.stdout.flush()
+    _IPC_OUT.write(json.dumps(payload, ensure_ascii=False) + "\n")
+    _IPC_OUT.flush()
 
 
 class RvcSidecar:
@@ -34,6 +42,9 @@ class RvcSidecar:
         self.index_rate: float = 0.0
         self.loaded: bool = False
         self.backend: Optional[Any] = None
+        self._prev_tail: Optional[Any] = None
+        self._in_path: Optional[str] = None
+        self._out_path: Optional[str] = None
 
     def _check_deps(self) -> dict[str, Any]:
         deps: dict[str, bool] = {}
@@ -101,6 +112,12 @@ class RvcSidecar:
             self.model_path = None
             self.loaded = False
             self.backend = None
+            self._prev_tail = None
+            for p in (self._in_path, self._out_path):
+                if p and os.path.exists(p):
+                    os.remove(p)
+            self._in_path = None
+            self._out_path = None
             return {"ok": True, "loaded": False}
 
         if cmd == "set_params":
@@ -109,6 +126,49 @@ class RvcSidecar:
             if "indexRate" in req:
                 self.index_rate = max(0.0, min(1.0, float(req["indexRate"])))
             return {"ok": True, "pitch": self.pitch, "indexRate": self.index_rate}
+
+        if cmd == "process_audio":
+            if not self.loaded or self.backend is None:
+                return {"ok": False, "error": "Model RVC belum dimuat."}
+            audio_b64 = req.get("audioB64", "")
+            sample_rate = int(req.get("sampleRate", 48000))
+            if not audio_b64:
+                return {"ok": False, "error": "Buffer audio kosong."}
+            try:
+                import numpy as np
+                import soundfile as sf
+
+                raw = base64.b64decode(audio_b64)
+                samples = np.frombuffer(raw, dtype=np.float32)
+                if samples.size == 0:
+                    return {"ok": True, "audioB64": "", "sampleRate": sample_rate}
+
+                if self._in_path is None:
+                    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as in_f:
+                        self._in_path = in_f.name
+                    self._out_path = self._in_path + ".out.wav"
+
+                sf.write(self._in_path, samples, sample_rate)
+                self.backend.set_params(
+                    f0up_key=self.pitch,
+                    index_rate=self.index_rate,
+                )
+                self.backend.infer_file(self._in_path, self._out_path)
+                out_audio, out_sr = sf.read(self._out_path, dtype="float32")
+
+                # Crossfade ~30 ms antar sambungan chunk agar transisi lebih halus
+                fade_len = min(int(out_sr * 0.03), out_audio.size // 2)
+                if fade_len > 0 and self._prev_tail is not None and self._prev_tail.size == fade_len:
+                    fade_in = np.linspace(0.0, 1.0, fade_len, dtype=np.float32)
+                    fade_out = 1.0 - fade_in
+                    out_audio[:fade_len] = out_audio[:fade_len] * fade_in + self._prev_tail * fade_out
+                if fade_len > 0 and out_audio.size >= fade_len:
+                    self._prev_tail = out_audio[-fade_len:].copy()
+
+                out_b64 = base64.b64encode(out_audio.tobytes()).decode("ascii")
+                return {"ok": True, "audioB64": out_b64, "sampleRate": int(out_sr)}
+            except Exception as exc:
+                return {"ok": False, "error": f"Gagal memproses audio RVC: {exc}"}
 
         if cmd == "status":
             return {
