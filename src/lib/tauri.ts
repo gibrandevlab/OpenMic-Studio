@@ -12,11 +12,14 @@ import type {
   MeterPayload,
   MonitorStatus,
   PresetsPayload,
+  PythonEnvStatus,
   Recording,
   RecorderState,
   SavePresetInput,
   SettingsPayload,
   StartRecordingOptions,
+  VoiceChangerState,
+  VoiceModelInfo,
 } from "../types";
 
 /** Event dari backend saat daftar perangkat audio berubah. */
@@ -230,4 +233,57 @@ export function savePreset(input: SavePresetInput): Promise<PresetsPayload> {
 /** Hapus preset EQ+DSP. */
 export function deletePreset(id: string): Promise<PresetsPayload> {
   return invoke<PresetsPayload>("delete_preset", { id });
+}
+
+/** Baca state Voice Changer (RVC v2 sidecar). */
+export function getVoiceChangerState(): Promise<VoiceChangerState> {
+  return invoke<VoiceChangerState>("get_voice_changer_state");
+}
+
+/** Daftar 5 model RVC v2 Jepang dari aa444rt/RVC_V2_models_5_japanese_womens. */
+export function listVoiceModels(): Promise<VoiceModelInfo[]> {
+  return invoke<VoiceModelInfo[]>("list_voice_models");
+}
+
+/** Cek ketersediaan Python untuk sidecar RVC v2. */
+export function checkPythonEnv(): Promise<PythonEnvStatus> {
+  return invoke<PythonEnvStatus>("check_python_env");
+}
+
+/** Pasang environment & dependensi Voice Changer secara otomatis ke venv lokal. */
+export function installVoiceEngine(): Promise<PythonEnvStatus> {
+  return invoke<PythonEnvStatus>("install_voice_engine");
+}
+
+/** Aktifkan atau nonaktifkan Voice Changer. */
+export function setVoiceChangerEnabled(
+  enabled: boolean,
+): Promise<VoiceChangerState> {
+  return invoke<VoiceChangerState>("set_voice_changer_enabled", { enabled });
+}
+
+/** Pilih model suara aktif. */
+export function setVoiceChangerModel(
+  modelId: string,
+): Promise<VoiceChangerState> {
+  return invoke<VoiceChangerState>("set_voice_changer_model", { modelId });
+}
+
+/** Atur pitch shift (-12..+12 semitone). */
+export function setVoiceChangerPitch(
+  pitchSemitones: number,
+): Promise<VoiceChangerState> {
+  return invoke<VoiceChangerState>("set_voice_changer_pitch", {
+    pitchSemitones,
+  });
+}
+
+/** Unduh model .pth dari Hugging Face secara on-demand. */
+export function downloadVoiceModel(modelId: string): Promise<VoiceModelInfo> {
+  return invoke<VoiceModelInfo>("download_voice_model", { modelId });
+}
+
+/** Hapus model .pth yang sudah diunduh. */
+export function deleteVoiceModel(modelId: string): Promise<VoiceModelInfo[]> {
+  return invoke<VoiceModelInfo[]>("delete_voice_model", { modelId });
 }

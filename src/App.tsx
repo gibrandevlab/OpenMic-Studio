@@ -37,6 +37,7 @@ import { EqualizerPage } from "./pages/EqualizerPage";
 import { LibraryPage } from "./pages/LibraryPage";
 import { RecorderPage } from "./pages/RecorderPage";
 import { SettingsPage } from "./pages/SettingsPage";
+import { VoiceChangerPage } from "./pages/VoiceChangerPage";
 import type {
   AudioDeviceInfo,
   DeviceLists,
@@ -647,6 +648,9 @@ function App() {
             </div>
             <div hidden={activeTab !== "effects"}>
               <EffectsPage />
+            </div>
+            <div hidden={activeTab !== "voice"}>
+              <VoiceChangerPage />
             </div>
             <div hidden={activeTab !== "recorder"}>
               <RecorderPage />

@@ -49,3 +49,4 @@
 - `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`: lulus (83 tes).
 - `npm run tauri build`: lulus (bundle MSI + NSIS).
 - Virtual Mic Output (ring buffer SPSC kedua, deteksi VB-CABLE/BlackHole/PipeWire, helper Linux `pactl`, UI Control & Settings): selesai secara lokal; belum diuji dengan VB-CABLE/Discord nyata.
+- Voice Changer RVC v2 (sidecar Python `scripts/rvc_sidecar.py`, katalog 5 model `aa444rt/RVC_V2_models_5_japanese_womens`, download/hapus on-demand, toggle ON/OFF, pitch shift -12..+12 st, tab `Voice`): selesai secara lokal (85 tes lulus); inference audio real-time lewat sidecar Python belum diuji dengan model `.pth` + GPU/mic nyata.

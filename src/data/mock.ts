@@ -7,7 +7,7 @@ import type {
 } from "../types";
 
 export const APP_NAME = "OpenMic Studio";
-export const APP_VERSION = "0.1.2";
+export const APP_VERSION = "0.1.3";
 
 export const MUTE_HOTKEY: Hotkey = {
   keys: ["Ctrl", "Shift", "M"],
@@ -19,6 +19,7 @@ export const NAV_ITEMS: NavItem[] = [
   { id: "control", label: "Control" },
   { id: "equalizer", label: "Equalizer" },
   { id: "effects", label: "Effects" },
+  { id: "voice", label: "Voice" },
   { id: "recorder", label: "Recorder" },
   { id: "library", label: "Library" },
   { id: "settings", label: "Settings" },

@@ -2,6 +2,7 @@ export type TabId =
   | "control"
   | "equalizer"
   | "effects"
+  | "voice"
   | "recorder"
   | "library"
   | "settings";
@@ -211,4 +212,33 @@ export interface ExportResult {
   format: string;
   peakLimited: boolean;
   warning: string | null;
+}
+
+export interface VoiceModelInfo {
+  id: string;
+  name: string;
+  fileName: string;
+  description: string;
+  sizeMb: number;
+  downloadUrl: string;
+  downloaded: boolean;
+  localPath: string | null;
+}
+
+export interface VoiceChangerState {
+  enabled: boolean;
+  selectedModelId: string | null;
+  pitchSemitones: number;
+  indexRate: number;
+  sidecarReady: boolean;
+  status: string;
+  modelsDir: string;
+  error: string | null;
+}
+
+export interface PythonEnvStatus {
+  available: boolean;
+  executable: string | null;
+  version: string | null;
+  message: string;
 }

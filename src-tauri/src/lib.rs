@@ -6,6 +6,7 @@ pub mod hotkey;
 pub mod library;
 pub mod recorder;
 pub mod tray;
+pub mod voice_changer;
 
 use audio::device::{create_linux_virtual_mic, list_devices, spawn_device_watcher};
 use audio::engine::{
@@ -23,6 +24,7 @@ use tauri_plugin_global_shortcut::ShortcutState;
 pub fn run() {
     let recorder = Arc::new(recorder::Recorder::new());
     let engine = AudioEngine::new(Arc::clone(&recorder));
+    let voice_changer = voice_changer::VoiceChangerManager::new();
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(
@@ -36,6 +38,7 @@ pub fn run() {
         )
         .manage(engine)
         .manage(recorder)
+        .manage(voice_changer)
         .setup(|app| {
             let handle = app.handle().clone();
             tray::setup(&handle)?;
@@ -78,7 +81,16 @@ pub fn run() {
             rename_recording,
             delete_recording,
             export_recording,
-            ffmpeg_available
+            ffmpeg_available,
+            voice_changer::get_voice_changer_state,
+            voice_changer::list_voice_models,
+            voice_changer::check_python_env,
+            voice_changer::install_voice_engine,
+            voice_changer::set_voice_changer_enabled,
+            voice_changer::set_voice_changer_model,
+            voice_changer::set_voice_changer_pitch,
+            voice_changer::download_voice_model,
+            voice_changer::delete_voice_model
         ]);
 
     match builder.build(tauri::generate_context!()) {
@@ -87,6 +99,9 @@ pub fn run() {
                 use tauri::Manager;
                 let _ = app_handle.state::<AudioEngine>().stop();
                 let _ = app_handle.state::<Arc<recorder::Recorder>>().stop();
+                app_handle
+                    .state::<voice_changer::VoiceChangerManager>()
+                    .shutdown();
             }
         }),
         Err(error) => eprintln!("Gagal menjalankan OpenMic Studio: {error}"),
