@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { TriangleAlert } from "lucide-react";
 import { Sidebar } from "./components/Sidebar";
 import { StatusBar } from "./components/StatusBar";
+import { StudioMicStage } from "./components/StudioMicStage";
 import { TopBar } from "./components/TopBar";
 import {
   CONTROL_DEFAULTS,
@@ -604,11 +605,20 @@ function App() {
         </div>
       ) : null}
 
-      <div className="flex min-h-0 flex-1 overflow-hidden">
-        <Sidebar activeTab={activeTab} onTabChange={setActiveTab} />
+      <div className="flex min-h-0 flex-1 gap-4 overflow-hidden px-4 py-3">
+        <StudioMicStage
+          deviceName={activeDevice?.name}
+          connected={connected}
+          muted={muted}
+          meter={meter}
+          onMutedChange={setMuted}
+        />
 
-        <main className="min-h-0 min-w-0 flex-1 overflow-y-auto overflow-x-hidden p-4">
-          <div className="mx-auto w-full max-w-6xl">
+        <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden rounded-2xl border border-white/10 bg-card/90 shadow-2xl">
+          <Sidebar activeTab={activeTab} onTabChange={setActiveTab} />
+
+          <main className="min-h-0 min-w-0 flex-1 overflow-y-auto overflow-x-hidden p-5">
+            <div className="mx-auto w-full max-w-5xl">
             <div hidden={activeTab !== "control"}>
               <ControlPage
                 device={activeDevice}
@@ -656,8 +666,9 @@ function App() {
                 onVirtualMicOutputChange={handleVirtualMicOutputChange}
               />
             </div>
-          </div>
-        </main>
+            </div>
+          </main>
+        </div>
       </div>
 
       <StatusBar

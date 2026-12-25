@@ -1,24 +1,6 @@
 import { useRef, type KeyboardEvent } from "react";
-import {
-  AudioLines,
-  CircleDot,
-  Library,
-  Settings,
-  SlidersHorizontal,
-  Sparkles,
-  type LucideIcon,
-} from "lucide-react";
-import { APP_VERSION, NAV_ITEMS } from "../data/mock";
+import { NAV_ITEMS } from "../data/mock";
 import type { TabId } from "../types";
-
-const TAB_ICONS: Record<TabId, LucideIcon> = {
-  control: SlidersHorizontal,
-  equalizer: AudioLines,
-  effects: Sparkles,
-  recorder: CircleDot,
-  library: Library,
-  settings: Settings,
-};
 
 interface SidebarProps {
   activeTab: TabId;
@@ -34,9 +16,9 @@ export function Sidebar({ activeTab, onTabChange }: SidebarProps) {
   ) => {
     let nextIndex: number | null = null;
 
-    if (event.key === "ArrowDown") {
+    if (event.key === "ArrowRight") {
       nextIndex = (index + 1) % NAV_ITEMS.length;
-    } else if (event.key === "ArrowUp") {
+    } else if (event.key === "ArrowLeft") {
       nextIndex = (index - 1 + NAV_ITEMS.length) % NAV_ITEMS.length;
     } else if (event.key === "Home") {
       nextIndex = 0;
@@ -55,40 +37,37 @@ export function Sidebar({ activeTab, onTabChange }: SidebarProps) {
   };
 
   return (
-    <aside className="flex w-56 shrink-0 flex-col border-r border-white/10 bg-card/60">
-      <nav
-        aria-label="Navigasi utama"
-        className="flex flex-1 flex-col gap-1 overflow-y-auto overflow-x-hidden p-3"
-      >
-        {NAV_ITEMS.map((item, index) => {
-          const Icon = TAB_ICONS[item.id];
-          const active = item.id === activeTab;
+    <nav
+      aria-label="Navigasi utama"
+      className="flex shrink-0 items-center gap-1 overflow-x-auto border-b border-white/10 px-5 pt-3"
+    >
+      {NAV_ITEMS.map((item, index) => {
+        const active = item.id === activeTab;
 
-          return (
-            <button
-              key={item.id}
-              ref={(element) => {
-                itemRefs.current[index] = element;
-              }}
-              type="button"
-              aria-current={active ? "page" : undefined}
-              onClick={() => onTabChange(item.id)}
-              onKeyDown={(event) => handleKeyDown(event, index)}
-              className={`flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left text-sm font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent ${
-                active
-                  ? "bg-accent/15 text-accent"
-                  : "text-slate-300 hover:bg-white/5 hover:text-slate-100"
-              }`}
-            >
-              <Icon size={18} aria-hidden="true" className="shrink-0" />
-              <span className="truncate">{item.label}</span>
-            </button>
-          );
-        })}
-      </nav>
-      <p className="border-t border-white/10 px-4 py-3 text-[11px] text-slate-500">
-        UI mock · v{APP_VERSION}
-      </p>
-    </aside>
+        return (
+          <button
+            key={item.id}
+            ref={(element) => {
+              itemRefs.current[index] = element;
+            }}
+            type="button"
+            aria-current={active ? "page" : undefined}
+            onClick={() => onTabChange(item.id)}
+            onKeyDown={(event) => handleKeyDown(event, index)}
+            className={`relative shrink-0 px-3 pb-3 pt-1 text-sm font-semibold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent ${
+              active ? "text-slate-100" : "text-slate-400 hover:text-slate-200"
+            }`}
+          >
+            {item.label}
+            {active ? (
+              <span
+                aria-hidden="true"
+                className="absolute inset-x-3 bottom-0 h-[3px] rounded-full bg-accent shadow-[0_0_10px_rgba(79,140,255,0.6)]"
+              />
+            ) : null}
+          </button>
+        );
+      })}
+    </nav>
   );
 }
